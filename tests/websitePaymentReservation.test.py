@@ -1,6 +1,8 @@
 """Exercise the reservation migration in a new socket-only PostgreSQL cluster."""
 
 import json
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,10 +16,15 @@ STAGE_2 = MIGRATIONS / "20261116000000_website_order_idempotency.sql"
 PAYMENT = MIGRATIONS / "20261118000000_website_payment_reservation.sql"
 DELIVERY = MIGRATIONS / "20261120000000_website_delivery_creation.sql"
 DELIVERY_JOBS = MIGRATIONS / "20261123000000_website_delivery_jobs.sql"
+DELIVERY_SNAPSHOTS = MIGRATIONS / "20261201000000_website_delivery_snapshots.sql"
+SNAPSHOT_CLAIM = MIGRATIONS / "20261201010000_website_delivery_snapshot_claim.sql"
+SNAPSHOT_AUTOMATION = MIGRATIONS / "20261201020000_website_delivery_snapshot_automation.sql"
+DYNAMIC_CHECKOUT = MIGRATIONS / "20261201030000_website_dynamic_checkout.sql"
 ROLLOUT = "'2026-11-23T15:00:00Z'"
 FIRST_LEASE = "'00000000-0000-4000-8000-000000000010'"
 SECOND_LEASE = "'00000000-0000-4000-8000-000000000020'"
 SHIPMENT_KEY = "'00000000-0000-4000-8000-000000000030'"
+SNAPSHOT_SHIPMENT_KEY = "'20000000-0000-4000-8000-000000000010'"
 SHIPMENT_BODY = """'{"order_external_id":"auto-recovery","recipient":{"full_name":"Fixture",
   "phone_number":"+79990000000"},"delivery":{"delivery_point":{"delivery_point_id":42}},
   "postings":[{"description":"Perfume","dimensions":{"weight_g":60},
@@ -85,6 +92,14 @@ class PaymentReservationTest(unittest.TestCase):
         cls.run_tool(*cls.psql, "-f", PAYMENT)
         cls.run_tool(*cls.psql, "-f", DELIVERY)
         cls.run_tool(*cls.psql, "-f", DELIVERY_JOBS)
+        cls.query(
+            "INSERT INTO public.website_order_deliveries (order_id, status) "
+            "SELECT id, 'calculated' FROM public.website_orders WHERE order_number = 'pre-migration'"
+        )
+        cls.run_tool(*cls.psql, "-f", DELIVERY_SNAPSHOTS)
+        cls.run_tool(*cls.psql, "-f", SNAPSHOT_CLAIM)
+        cls.run_tool(*cls.psql, "-f", SNAPSHOT_AUTOMATION)
+        cls.run_tool(*cls.psql, "-f", DYNAMIC_CHECKOUT)
 
     @staticmethod
     def run_tool(tool, *args):
@@ -467,6 +482,550 @@ class PaymentReservationTest(unittest.TestCase):
         self.assertEqual(self.query(
             f"SELECT creation_state FROM public.website_order_deliveries WHERE order_id = {order_id}"
         ), "creating")
+
+    @staticmethod
+    def snapshot_fixture(number):
+        prepared = {
+            "order": {"order_number": number, "customer_name": "Fixture", "phone": "+79990000000",
+                      "subtotal": 150.25, "delivery_price": 0, "total": 150.25, "pricing_mode": "website"},
+            "items": [
+                {"variant_id": 41, "quantity": 1, "unit_price": 25.25, "line_total": 25.25},
+                {"variant_id": 42, "quantity": 1, "unit_price": 62.50, "line_total": 62.50},
+                {"variant_id": 42, "quantity": 1, "unit_price": 62.50, "line_total": 62.50},
+            ],
+            "delivery": {"provider": "ozon", "delivery_type": "pvz", "delivery_point_id": "42",
+                         "delivery_cost": 94.25, "insurance_cost": 10, "customer_delivery_price": 0,
+                         "estimated_delivery_days": 2, "cutoff_at": "2099-01-01T00:00:00.123456Z"},
+        }
+        snapshots = {
+            "checkout_parcel_snapshot": {"version": 2, "dimensions": {
+                "length_mm": 200, "width_mm": 60, "height_mm": 80, "weight_g": 160,
+            }, "items": [
+                {"variantId": 41, "quantity": 1, "volumeMl": 3},
+                {"variantId": 42, "quantity": 2, "volumeMl": 50},
+            ]},
+            "quote_snapshot": {
+                "version": 1, "shipmentMethodId": "1020005033142790", "pickupPointId": "42",
+                "currencyCode": "RUB", "declaredValue": "150.25", "deliveryCost": "94.25",
+                "insuranceCost": "10.00", "customerDeliveryPrice": "0.00", "estimatedDeliveryDays": 2,
+                "quotedAt": "2098-12-31T12:00:00Z", "cutoffAt": "2099-01-01T00:00:00.123456Z",
+            },
+        }
+        return prepared, snapshots
+
+    @staticmethod
+    def snapshot_rpc(key, prepared=None, snapshots=None, request_hash="a"):
+        def sql_json(value):
+            return "NULL" if value is None else f"$${json.dumps(value)}$$::jsonb"
+        return (
+            f"public.persist_website_order_v2('{key}', '{request_hash * 64}', "
+            f"{sql_json(prepared)}, {sql_json(snapshots)})"
+        )
+
+    def test_delivery_snapshot_atomic_insert_and_versioned_replay(self):
+        key = "10000000-0000-4000-8000-000000000001"
+        prepared, snapshots = self.snapshot_fixture("snapshot-replay")
+        role = "SET ROLE service_role; "
+        self.assertEqual(self.query(role + f"SELECT {self.snapshot_rpc(key)}->>'outcome'"), "ready")
+        created = json.loads(self.query(role + f"SELECT {self.snapshot_rpc(key, prepared, snapshots)}"))
+        self.assertEqual(created["outcome"], "created")
+        order_id = created["response"]["order"]["id"]
+        saved = self.query(
+            "SELECT jsonb_build_object('checkout_parcel_snapshot', checkout_parcel_snapshot, 'quote_snapshot', quote_snapshot) "
+            f"FROM public.website_order_deliveries WHERE order_id = {order_id}"
+        )
+        self.assertEqual(json.loads(saved), snapshots)
+        self.assertEqual(self.query(
+            f"SELECT count(*) FROM public.website_order_items WHERE order_id = {order_id}"
+        ), "3")
+        for role_name in ("anon", "authenticated"):
+            with self.assertRaisesRegex(RuntimeError, "permission denied for function"):
+                self.query(f"SET ROLE {role_name}; SELECT {self.snapshot_rpc(key)}")
+
+        # A retry after new pricing/calculator output returns the original response.
+        bad_snapshots = {"checkout_parcel_snapshot": {"version": 999}}
+        replay = json.loads(self.query(role + f"SELECT {self.snapshot_rpc(key, {}, bad_snapshots)}"))
+        self.assertEqual(replay, {"outcome": "completed", "response": created["response"]})
+        legacy = json.loads(self.query(role + f"SELECT public.persist_website_order_v1('{key}', '{'a' * 64}')"))
+        self.assertEqual(legacy, replay)
+        self.assertEqual(self.query(role + f"SELECT {self.snapshot_rpc(key, request_hash='b')}->>'outcome'"), "conflict")
+
+    def test_invalid_snapshots_roll_back_order_and_keep_reservation(self):
+        key = "10000000-0000-4000-8000-000000000002"
+        prepared, snapshots = self.snapshot_fixture("snapshot-rollback")
+        role = "SET ROLE service_role; "
+        self.query(role + f"SELECT {self.snapshot_rpc(key)}")
+        mutations = [
+            ("pair", lambda p, s: s.pop("quote_snapshot")),
+            ("allocation", lambda p, s: s["checkout_parcel_snapshot"]["items"][1].update(quantity=1)),
+            ("dimension", lambda p, s: s["checkout_parcel_snapshot"]["dimensions"].update(weight_g=0)),
+            ("declared value", lambda p, s: s["quote_snapshot"].update(declaredValue="151.25")),
+            ("PVZ", lambda p, s: s["quote_snapshot"].update(pickupPointId="43")),
+            ("charge", lambda p, s: s["quote_snapshot"].update(customerDeliveryPrice="1.00")),
+            ("insurance", lambda p, s: s["quote_snapshot"].update(insuranceCost="10.001")),
+            ("cutoff", lambda p, s: s["quote_snapshot"].update(cutoffAt="2099-01-01T00:00:00Z")),
+            ("line pricing", lambda p, s: p["items"][0].update(unit_price=25.50)),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(label=label):
+                bad_prepared, bad_snapshots = deepcopy((prepared, snapshots))
+                mutate(bad_prepared, bad_snapshots)
+                with self.assertRaisesRegex(RuntimeError, r"Both delivery snapshots|Invalid website|Website parcel|Website delivery quote"):
+                    self.query(role + f"SELECT {self.snapshot_rpc(key, bad_prepared, bad_snapshots)}")
+                self.assertEqual(self.query(
+                    "SELECT count(*) FROM public.website_orders WHERE order_number = 'snapshot-rollback'"
+                ), "0")
+                self.assertEqual(self.query(
+                    f"SELECT state, order_id IS NULL FROM public.website_order_requests WHERE idempotency_key = '{key}'"
+                ), "reserved|t")
+        self.assertEqual(self.query(role + f"SELECT {self.snapshot_rpc(key, prepared, snapshots)}->>'outcome'"), "created")
+
+    def test_delivery_snapshot_concurrent_finalizers(self):
+        key = "10000000-0000-4000-8000-000000000003"
+        prepared, snapshots = self.snapshot_fixture("snapshot-concurrent")
+        role = "SET ROLE service_role; "
+        self.query(role + f"SELECT {self.snapshot_rpc(key)}")
+        finalization = f"SELECT {self.snapshot_rpc(key, prepared, snapshots)}->>'outcome';"
+        with subprocess.Popen(self.psql, env={}, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as first:
+            try:
+                first.stdin.write("BEGIN; " + role + finalization + "\n")
+                first.stdin.flush()
+                self.assertEqual(first.stdout.readline().strip(), "created")
+                self.assertEqual(self.query(role + finalization), "in_progress")
+                first.communicate("COMMIT;\n", timeout=10)
+                self.assertEqual(first.returncode, 0)
+            finally:
+                if first.poll() is None:
+                    first.kill()
+        self.assertEqual(self.query(role + finalization), "completed")
+        self.assertEqual(self.query(
+            "SELECT count(*) FROM public.website_orders o JOIN public.website_order_deliveries d ON d.order_id = o.id "
+            "WHERE o.order_number = 'snapshot-concurrent' AND checkout_parcel_snapshot IS NOT NULL AND quote_snapshot IS NOT NULL"
+        ), "1")
+
+    def test_snapshots_and_existing_shipment_claim_are_independently_immutable(self):
+        order_id, claim = self.snapshot_claim_fixture(50)
+        with self.assertRaisesRegex(RuntimeError, "delivery snapshots are immutable"):
+            self.query(f"UPDATE public.website_order_deliveries SET checkout_parcel_snapshot = NULL WHERE order_id = {order_id}")
+        shipment_key = "'00000000-0000-4000-8000-000000000055'"
+        self.assertEqual(self.query(
+            "SET ROLE service_role; " + self.snapshot_claim_sql(order_id, json.dumps(claim), key=shipment_key)
+        ), shipment_key.strip("'"))
+        for column in ("checkout_parcel_snapshot", "quote_snapshot"):
+            with self.assertRaisesRegex(RuntimeError, "delivery snapshots are immutable"):
+                self.query(f"UPDATE public.website_order_deliveries SET {column} = NULL WHERE order_id = {order_id}")
+        with self.assertRaisesRegex(RuntimeError, "delivery snapshots are immutable"):
+            self.query(f"DELETE FROM public.website_order_deliveries WHERE order_id = {order_id}")
+        for column in ("parcel", "creation_key", "creation_body"):
+            with self.assertRaisesRegex(RuntimeError, "claimed website delivery parcel, request and key are immutable"):
+                self.query(f"UPDATE public.website_order_deliveries SET {column} = NULL WHERE order_id = {order_id}")
+        self.assertEqual(self.query(
+            "SELECT checkout_parcel_snapshot IS NOT NULL, quote_snapshot IS NOT NULL, creation_state "
+            f"FROM public.website_order_deliveries WHERE order_id = {order_id}"
+        ), "t|t|creating")
+
+    def test_legacy_delivery_snapshot_columns_remain_null(self):
+        self.assertEqual(self.query(
+            "SELECT checkout_parcel_snapshot IS NULL, quote_snapshot IS NULL "
+            "FROM public.website_order_deliveries d JOIN public.website_orders o ON o.id = d.order_id "
+            "WHERE o.order_number = 'pre-migration'"
+        ), "t|t")
+        key = "10000000-0000-4000-8000-000000000005"
+        prepared, _ = self.snapshot_fixture("snapshot-legacy")
+        created = json.loads(self.query(
+            f"SET ROLE service_role; SELECT public.persist_website_order_v1('{key}', '{'a' * 64}', "
+            f"$${json.dumps(prepared)}$$::jsonb)"
+        ))
+        order_id = created["response"]["order"]["id"]
+        self.assertEqual(self.query(
+            "SELECT checkout_parcel_snapshot IS NULL, quote_snapshot IS NULL "
+            f"FROM public.website_order_deliveries WHERE order_id = {order_id}"
+        ), "t|t")
+        with self.assertRaisesRegex(RuntimeError, "delivery snapshots are immutable"):
+            self.query(
+                f"UPDATE public.website_order_deliveries SET checkout_parcel_snapshot = '{{}}' WHERE order_id = {order_id}"
+            )
+
+    def snapshot_claim_fixture(self, suffix, cutoff=None, paid=True):
+        order_key = f"20000000-0000-4000-8000-{suffix:012d}"
+        number = f"snapshot-claim-{suffix}"
+        prepared, snapshots = self.snapshot_fixture(number)
+        quote = snapshots["quote_snapshot"]
+        if cutoff:
+            quote.update(cutoffAt=cutoff, quotedAt="1999-01-01T00:00:00Z")
+            prepared["delivery"]["cutoff_at"] = cutoff
+        rpc = self.snapshot_rpc(order_key, prepared, snapshots)
+        order_id = json.loads(self.query(f"SET ROLE service_role; SELECT {rpc}"))["response"]["order"]["id"]
+        if paid:
+            self.query(
+                f"UPDATE public.website_orders SET status = 'paid', payment_state = 'confirmed', "
+                f"ozon_payment_id = '{number}' WHERE id = {order_id}"
+            )
+        body = {
+            "order_external_id": number,
+            "recipient": {"phone_number": "+79990000000", "full_name": "Fixture"},
+            "delivery": {"delivery_point": {"delivery_point_id": 42}},
+            "postings": [{
+                "request_id": 1, "posting_external_id": f"{number}-1",
+                "shipment_method_id": int(quote["shipmentMethodId"]), "description": "Perfume",
+                "declared_value": {"amount": quote["declaredValue"], "currency_code": "RUB"},
+                "cutoff_at": quote["cutoffAt"], "dimensions": snapshots["checkout_parcel_snapshot"]["dimensions"],
+            }],
+        }
+        return order_id, body
+
+    @staticmethod
+    def snapshot_claim_sql(order_id, body, key=SNAPSHOT_SHIPMENT_KEY, retry=False):
+        return (
+            "SELECT creation_key FROM public.claim_website_delivery_creation_v2("
+            f"{order_id}, {key}, $${body}$$, {str(retry).lower()});"
+        )
+
+    def test_snapshot_claim_binds_the_complete_body_and_preserves_exact_replay(self):
+        order_id, body = self.snapshot_claim_fixture(1)
+        role = "SET ROLE service_role; "
+        for label, mutate in [
+            ("dimensions", lambda b: b["postings"][0]["dimensions"].update(weight_g=161)),
+            ("value", lambda b: b["postings"][0]["declared_value"].update(amount="150.26")),
+            ("cutoff precision", lambda b: b["postings"][0].update(cutoff_at="2099-01-01T00:00:00.123455Z")),
+            ("method", lambda b: b["postings"][0].update(shipment_method_id=1)),
+            ("pickup point", lambda b: b["delivery"]["delivery_point"].update(delivery_point_id=43)),
+            ("posting reference", lambda b: b["postings"][0].update(posting_external_id="other")),
+            ("second posting", lambda b: b["postings"].append(b["postings"][0])),
+        ]:
+            with self.subTest(label=label):
+                bad = deepcopy(body)
+                mutate(bad)
+                self.assertEqual(self.query(role + self.snapshot_claim_sql(order_id, json.dumps(bad))), "")
+        request = json.dumps(body)
+        claim = self.snapshot_claim_sql(order_id, request)
+        for browser_role in ("anon", "authenticated"):
+            with self.assertRaisesRegex(RuntimeError, r"permission denied for function"):
+                self.query(f"SET ROLE {browser_role}; " + claim)
+        self.assertEqual(self.query(role + claim), SNAPSHOT_SHIPMENT_KEY.strip("'"))
+        row = f"WHERE order_id = {order_id}"
+        self.assertEqual(self.query(
+            "SELECT parcel->>'weight_g', creation_state FROM public.website_order_deliveries " + row
+        ), "160|creating")
+        for field in ("creation_key", "creation_body", "parcel"):
+            with self.assertRaisesRegex(RuntimeError, "claimed website delivery parcel, request and key are immutable"):
+                self.query(f"UPDATE public.website_order_deliveries SET {field} = NULL " + row)
+        self.query("UPDATE public.website_order_deliveries SET creation_state = 'unknown' " + row)
+        self.assertEqual(self.query(role + claim), "")
+        self.assertEqual(self.query(role + self.snapshot_claim_sql(
+            order_id, request + " ", retry=True
+        )), "")
+        self.assertEqual(self.query(role + self.snapshot_claim_sql(
+            order_id, request, key="'20000000-0000-4000-8000-000000000021'", retry=True
+        )), "")
+        self.assertEqual(self.query(role + self.snapshot_claim_sql(order_id, request, retry=True)), SNAPSHOT_SHIPMENT_KEY.strip("'"))
+
+    def test_snapshot_claim_rejects_unpaid_expired_or_changed_persisted_inputs(self):
+        role = "SET ROLE service_role; "
+        for suffix, options, mutation in [
+            (2, {"paid": False}, None),
+            (3, {"cutoff": "2000-01-01T00:00:00Z"}, None),
+            (4, {}, "UPDATE public.website_order_items SET quantity = 2 WHERE order_id = {id} AND variant_id = 41"),
+            (5, {}, "UPDATE public.website_order_deliveries SET insurance_cost = 11 WHERE order_id = {id}"),
+            (6, {}, "UPDATE public.website_order_deliveries SET cutoff_at = cutoff_at - interval '1 microsecond' WHERE order_id = {id}"),
+        ]:
+            with self.subTest(case=suffix):
+                order_id, body = self.snapshot_claim_fixture(suffix, **options)
+                if mutation:
+                    self.query(mutation.format(id=order_id))
+                self.assertEqual(self.query(role + self.snapshot_claim_sql(order_id, json.dumps(body))), "")
+
+    def test_snapshot_claim_has_one_concurrent_winner(self):
+        order_id, body = self.snapshot_claim_fixture(7)
+        request = json.dumps(body)
+        first_key = "'20000000-0000-4000-8000-000000000011'"
+        second_key = "'20000000-0000-4000-8000-000000000012'"
+        with subprocess.Popen(self.psql, env={}, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as first:
+            try:
+                first.stdin.write("BEGIN; SET ROLE service_role; " + self.snapshot_claim_sql(order_id, request, first_key) + "\n")
+                first.stdin.flush()
+                self.assertEqual(first.stdout.readline().strip(), first_key.strip("'"))
+                with self.assertRaisesRegex(RuntimeError, "lock timeout"):
+                    self.query("SET ROLE service_role; " + self.snapshot_claim_sql(order_id, request, second_key))
+                first.communicate("COMMIT;\n", timeout=10)
+                self.assertEqual(first.returncode, 0)
+            finally:
+                if first.poll() is None:
+                    first.kill()
+        self.assertEqual(self.query("SET ROLE service_role; " + self.snapshot_claim_sql(order_id, request, second_key)), "")
+
+    def snapshot_auto_fixture(self, suffix, items, dimensions):
+        number = f"snapshot-auto-{suffix}"
+        key = f"30000000-0000-4000-8000-{suffix:012d}"
+        prepared, snapshots = self.snapshot_fixture(number)
+        units = sum(qty for _, _, qty in items)
+        declared = f"{units * 100}.25" if units == 1 else f"{units * 100}.00"
+        unit_price = 100.25 if units == 1 else 100
+        prepared["order"].update(total=declared, subtotal=declared)
+        prepared["items"] = [{"variant_id": variant, "quantity": qty, "unit_price": unit_price,
+                             "line_total": unit_price * qty} for variant, _, qty in items]
+        snapshots["checkout_parcel_snapshot"].update(
+            items=[{"variantId": variant, "volumeMl": volume, "quantity": qty} for variant, volume, qty in items],
+            dimensions=dimensions,
+        )
+        snapshots["quote_snapshot"]["declaredValue"] = declared
+        profiles = [{"counts": [sum(qty for _, volume, qty in items if volume == target)
+                                for target in (3, 10, 20, 30, 50)], "dimensions": dimensions}]
+        order_id = json.loads(self.query(
+            f"SET ROLE service_role; SELECT {self.snapshot_rpc(key, prepared, snapshots)}"
+        ))["response"]["order"]["id"]
+        self.query(f"""
+          UPDATE public.website_orders SET created_at = {ROLLOUT}, payment_state = 'ready',
+            ozon_payment_id = '{number}', payment_link = 'https://payment.example.invalid/link' WHERE id = {order_id};
+        """)
+        quote = snapshots["quote_snapshot"]
+        body = {
+            "order_external_id": number,
+            "recipient": {"phone_number": "+79990000000", "full_name": "Fixture"},
+            "delivery": {"delivery_point": {"delivery_point_id": 42}},
+            "postings": [{"request_id": 1, "posting_external_id": f"{number}-1",
+                          "shipment_method_id": int(quote["shipmentMethodId"]), "description": "Perfume",
+                          "cutoff_at": quote["cutoffAt"], "dimensions": dimensions,
+                          "declared_value": {"amount": declared, "currency_code": "RUB"}}],
+        }
+        return order_id, number, int(declared.replace(".", "")), profiles, body
+
+    @staticmethod
+    def snapshot_settlement_sql(fixture, start=ROLLOUT, pilot="NULL"):
+        order_id, number, amount, profiles, _ = fixture
+        return ("SELECT id FROM public.confirm_website_order_payment_and_queue_delivery_v2("
+                f"{order_id}, '{number}', '{number}', {amount}, {pilot}, {start}, $${json.dumps(profiles)}$$::jsonb);")
+
+    def test_snapshot_auto_settlement_approves_each_explicit_composition_and_box(self):
+        role = "SET ROLE service_role; "
+        for suffix, items, length, width, height, weight in [
+            *((index, [(424 + index, volume, 1)], 100, 50, 20, 60)
+              for index, volume in enumerate((3, 10, 20, 30, 50), 1)),
+            (6, [(430, 50, 2)], 200, 60, 80, 110),
+            (7, [(430, 50, 3), (431, 50, 2), (432, 10, 1)], 400, 100, 120, 310),
+        ]:
+            with self.subTest(case=suffix):
+                f = self.snapshot_auto_fixture(suffix, items, dict(
+                    length_mm=length, width_mm=width, height_mm=height, weight_g=weight))
+                order_id, _, _, profiles, _ = f
+                self.assertEqual(self.query(
+                    f"SELECT public.website_delivery_auto_eligible_v2({order_id}, {ROLLOUT}, $${json.dumps(profiles)}$$)"
+                ), "f")
+                sql = self.snapshot_settlement_sql(f)
+                self.assertEqual(self.query(role + sql), str(order_id))
+                self.assertEqual(self.query(role + sql), "")
+                self.assertEqual(self.query(f"SELECT shipment_mode FROM public.website_delivery_jobs WHERE order_id = {order_id}"), "snapshot")
+                self.query(f"DELETE FROM public.website_delivery_jobs WHERE order_id = {order_id}")
+
+    def test_snapshot_auto_ineligible_payment_and_no_historical_backfill(self):
+        role = "SET ROLE service_role; "
+        dimensions = dict(length_mm=100, width_mm=50, height_mm=20, weight_g=60)
+        for suffix, mutation, start in [
+            (10, "", "NULL"),
+            (11, "UPDATE public.website_orders SET created_at = '2026-11-23T14:59:59Z' WHERE id = {id};", ROLLOUT),
+            (12, "UPDATE public.website_order_deliveries SET cutoff_at = '2000-01-01Z' WHERE order_id = {id};", ROLLOUT),
+            (13, "UPDATE public.website_order_deliveries SET quote_snapshot = NULL WHERE order_id = {id};", ROLLOUT),
+            (14, "UPDATE public.website_order_deliveries SET quote_snapshot = quote_snapshot || '{{\"version\":2}}' WHERE order_id = {id};", ROLLOUT),
+            (15, "UPDATE public.website_order_deliveries SET quote_snapshot = quote_snapshot || '{{\"cutoffAt\":\"not a date\"}}' WHERE order_id = {id};", ROLLOUT),
+            (16, "UPDATE public.website_order_deliveries SET external_order_number = 'fixture' WHERE order_id = {id};", ROLLOUT),
+            (17, "", ROLLOUT),
+        ]:
+            with self.subTest(case=suffix):
+                f = self.snapshot_auto_fixture(suffix, [(422, 3, 1)], dimensions)
+                order_id = f[0]
+                if mutation:
+                    # The normal insert/update trigger rejects malformed snapshots.
+                    self.query("ALTER TABLE public.website_order_deliveries DISABLE TRIGGER check_website_delivery_snapshots_v1; "
+                               + mutation.format(id=order_id)
+                               + "ALTER TABLE public.website_order_deliveries ENABLE TRIGGER check_website_delivery_snapshots_v1;")
+                if suffix == 17:
+                    f[3][0]["counts"] = [0, 1, 0, 0, 0]
+                self.assertEqual(self.query(role + self.snapshot_settlement_sql(f, start=start, pilot=ROLLOUT)), str(order_id))
+                self.assertEqual(self.state(order_id), "confirmed")
+                self.assertEqual(self.query(role + self.snapshot_settlement_sql(f)), "")
+                self.assertEqual(self.query(
+                    f"SELECT state, failure_reason FROM public.website_delivery_jobs WHERE order_id = {order_id}"
+                ), "blocked|CUTOFF_EXPIRED" if suffix == 12 else "blocked|SNAPSHOT_PAYMENT_REVIEW")
+
+    def test_snapshot_auto_registration_concurrency_and_rollback(self):
+        dimensions = dict(length_mm=100, width_mm=50, height_mm=20, weight_g=60)
+        f = self.snapshot_auto_fixture(20, [(423, 3, 1)], dimensions)
+        role = "SET ROLE service_role; "
+        self.assert_one_concurrent_winner(self.snapshot_settlement_sql(f), str(f[0]))
+        self.assertEqual(self.query(f"SELECT count(*) FROM public.website_delivery_jobs WHERE order_id = {f[0]}"), "1")
+        self.query(f"DELETE FROM public.website_delivery_jobs WHERE order_id = {f[0]}")
+
+        f = self.snapshot_auto_fixture(21, [(423, 3, 1)], dimensions)
+        self.query("BEGIN; " + role + self.snapshot_settlement_sql(f) + "ROLLBACK;")
+        self.assertEqual(self.state(f[0]), "ready")
+        self.assertEqual(self.query(f"SELECT count(*) FROM public.website_delivery_jobs WHERE order_id = {f[0]}"), "0")
+        self.query(f"ALTER TABLE public.website_delivery_jobs ADD CONSTRAINT fixture_queue_failure CHECK (order_id <> {f[0]})")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "fixture_queue_failure"):
+                self.query(role + self.snapshot_settlement_sql(f))
+            self.assertEqual(self.state(f[0]), "ready")
+        finally:
+            self.query("ALTER TABLE public.website_delivery_jobs DROP CONSTRAINT fixture_queue_failure")
+
+    def test_snapshot_auto_lease_binding_and_durable_operator_review(self):
+        role = "SET ROLE service_role; "
+        dimensions = dict(length_mm=100, width_mm=50, height_mm=20, weight_g=60)
+        f = self.snapshot_auto_fixture(22, [(422, 3, 1)], dimensions)
+        order_id, _, _, profiles, body = f
+        request = json.dumps(body)
+        key = "'30000000-0000-4000-8000-000000000100'"
+        self.query(role + self.snapshot_settlement_sql(f, pilot=ROLLOUT))
+        self.assertEqual(self.query(role + self.claim_job(FIRST_LEASE)), "")
+        self.assertEqual(self.query(
+            role + f"SELECT order_id, shipment_mode FROM public.claim_website_delivery_job_v2({FIRST_LEASE}, NULL, {ROLLOUT})"
+        ), f"{order_id}|snapshot")
+
+        def claim(lease, approval=profiles):
+            return (f"SELECT creation_key FROM public.claim_website_delivery_for_job_v2({order_id}, {lease}, "
+                    f"{ROLLOUT}, {key}, $${request}$$, $${json.dumps(approval)}$$);")
+
+        self.assertEqual(self.query(role + claim(SECOND_LEASE)), "")
+        self.assertEqual(self.query(role + claim(FIRST_LEASE, [])), "")
+        self.assertEqual(self.query(
+            role + f"SELECT creation_key FROM public.claim_website_delivery_creation_v1({order_id}, {key}, $${request}$$, false)"
+        ), "")
+        self.assertEqual(self.query(role + claim(FIRST_LEASE)), key.strip("'"))
+        self.assertEqual(self.query(role + claim(FIRST_LEASE)), "")
+        self.assertEqual(self.query(role + self.snapshot_claim_sql(order_id, request)), "")
+        self.query(
+            "UPDATE public.website_order_deliveries SET creation_state = 'retryable', "
+            f"creation_error = 'MERCHANT_QUOTE_CHANGED' WHERE order_id = {order_id}"
+        )
+        self.expire_job(order_id)
+        self.assertEqual(self.query(
+            role + f"SELECT order_id FROM public.claim_website_delivery_job_v2({SECOND_LEASE}, NULL, {ROLLOUT})"
+        ), "")
+        self.assertEqual(self.query(
+            f"SELECT state, failure_reason, attempts FROM public.website_delivery_jobs WHERE order_id = {order_id}"
+        ), "blocked|MERCHANT_QUOTE_CHANGED|1")
+        self.assertEqual(self.query(
+            role + f"SELECT order_id FROM public.claim_website_delivery_job_v2({SECOND_LEASE}, NULL, {ROLLOUT})"
+        ), "")
+
+    def test_snapshot_rollout_keeps_legacy_pilot_jobs_on_v1(self):
+        order_id = self.seed_delivery_job_order("dual-rollout-pilot")
+        role = "SET ROLE service_role; "
+        self.addCleanup(self.query, f"DELETE FROM public.website_delivery_jobs WHERE order_id = {order_id}")
+        self.assertEqual(self.query(
+            role + "SELECT id FROM public.confirm_website_order_payment_and_queue_delivery_v2("
+            f"{order_id}, 'dual-rollout-pilot', 'dual-rollout-pilot', 125045, {ROLLOUT}, {ROLLOUT}, '[]')"
+        ), str(order_id))
+        self.assertEqual(self.query(
+            role + f"SELECT order_id FROM public.claim_website_delivery_job_v2({FIRST_LEASE}, NULL, {ROLLOUT})"
+        ), "")
+        self.assertEqual(self.query(role + self.claim_job(FIRST_LEASE)), str(order_id))
+        self.assertEqual(self.query(f"SELECT shipment_mode FROM public.website_delivery_jobs WHERE order_id = {order_id}"), "pilot")
+
+    def test_snapshot_auto_and_manual_claims_contend_and_unknown_jobs_do_not_repeat(self):
+        f = self.snapshot_auto_fixture(23, [(423, 3, 1)], dict(length_mm=100, width_mm=50, height_mm=20, weight_g=60))
+        order_id, _, _, profiles, body = f
+        role = "SET ROLE service_role; "
+        key = "'30000000-0000-4000-8000-000000000101'"
+        request = json.dumps(body)
+        self.query(role + self.snapshot_settlement_sql(f))
+        poll = f"SELECT order_id FROM public.claim_website_delivery_job_v2({{lease}}, NULL, {ROLLOUT})"
+        self.assertEqual(self.query(role + poll.format(lease=FIRST_LEASE)), str(order_id))
+        automatic = (f"SELECT creation_key FROM public.claim_website_delivery_for_job_v2({order_id}, {FIRST_LEASE}, "
+                     f"{ROLLOUT}, {key}, $${request}$$, $${json.dumps(profiles)}$$);")
+        with subprocess.Popen(self.psql, env={}, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as first:
+            try:
+                first.stdin.write("BEGIN; " + role + automatic + "\n")
+                first.stdin.flush()
+                self.assertEqual(first.stdout.readline().strip(), key.strip("'"))
+                with self.assertRaisesRegex(RuntimeError, r"lock timeout"):
+                    self.query(role + self.snapshot_claim_sql(order_id, request))
+                first.communicate("COMMIT;\n", timeout=10)
+                self.assertEqual(first.returncode, 0)
+            finally:
+                if first.poll() is None:
+                    first.kill()
+        self.expire_job(order_id)
+        self.assertEqual(self.query(role + poll.format(lease=SECOND_LEASE)), "")
+        self.assertEqual(self.query(role + poll.format(lease=SECOND_LEASE)), "")
+        self.assertEqual(self.query(
+            "SELECT j.state, j.failure_reason, j.attempts, d.creation_state FROM public.website_delivery_jobs j "
+            f"JOIN public.website_order_deliveries d USING (order_id) WHERE j.order_id = {order_id}"
+        ), "blocked|CREATE_OUTCOME_UNKNOWN|1|unknown")
+        # A separately authorized operator can explicitly replay the exact saved claim.
+        self.assertEqual(self.query(role + self.snapshot_claim_sql(
+            order_id, request, key=key, retry=True
+        )), key.strip("'"))
+
+    def test_snapshot_checkout_payment_requires_current_approval_and_cutoff(self):
+        order_id, _ = self.snapshot_claim_fixture(91, paid=False)
+        self.query(f"UPDATE public.website_orders SET created_at = {ROLLOUT} WHERE id = {order_id}")
+        role = "SET ROLE service_role; "
+        profiles = [{"counts": [1, 0, 0, 0, 2], "dimensions": {
+            "length_mm": 200, "width_mm": 60, "height_mm": 80, "weight_g": 160,
+        }}]
+
+        def reserve(approved, start=ROLLOUT):
+            return self.query(role + (
+                f"SELECT id FROM public.reserve_website_order_payment_v2({order_id}, {start}, "
+                f"$${json.dumps(approved)}$$::jsonb)"
+            ))
+
+        self.assertEqual(self.query(role + f"SELECT public.website_dynamic_checkout_ready_v1({ROLLOUT})"), "t")
+        self.assertEqual(self.query(role + "SELECT public.website_dynamic_checkout_ready_v1('2099-01-01Z')"), "f")
+        self.assertEqual(self.query(role + self.claim_sql(order_id)), "")
+        self.assertEqual(reserve([]), "")
+        self.assertEqual(reserve(profiles, "'2099-01-01T00:00:00Z'"), "")
+        self.assertEqual(reserve(profiles), str(order_id))
+        self.assertEqual(reserve(profiles), "")
+
+        expired_id, _ = self.snapshot_claim_fixture(92, cutoff="2000-01-01T00:00:00Z", paid=False)
+        self.query(f"UPDATE public.website_orders SET created_at = {ROLLOUT} WHERE id = {expired_id}")
+        order_id = expired_id
+        self.assertEqual(reserve(profiles), "")
+        self.assertEqual(self.state(expired_id), "unset")
+
+    def test_snapshot_payment_requires_hour_and_late_verified_payment_is_durable(self):
+        role = "SET ROLE service_role; "
+        profiles = [{"counts": [1, 0, 0, 0, 2], "dimensions": {
+            "length_mm": 200, "width_mm": 60, "height_mm": 80, "weight_g": 160,
+        }}]
+        for suffix, minutes, expected in [(93, 59, False), (94, 61, True)]:
+            cutoff = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
+            order_id, _ = self.snapshot_claim_fixture(suffix, cutoff=cutoff, paid=False)
+            self.query(f"UPDATE public.website_orders SET created_at = {ROLLOUT} WHERE id = {order_id}")
+            self.assertEqual(self.query(role + (
+                f"SELECT id FROM public.reserve_website_order_payment_v2({order_id}, {ROLLOUT}, "
+                f"$${json.dumps(profiles)}$$::jsonb)"
+            )), str(order_id) if expected else "")
+            self.assertEqual(self.state(order_id), "reserved" if expected else "unset")
+
+        for suffix, snapshot_auto in [(95, False), (96, True)]:
+            order_id, _ = self.snapshot_claim_fixture(suffix, cutoff="2000-01-01T00:00:00Z", paid=False)
+            reference = f"snapshot-claim-{suffix}"
+            self.query(f"""
+              UPDATE public.website_orders SET created_at = {ROLLOUT}, payment_state = 'ready',
+                ozon_payment_id = '{reference}', payment_link = 'https://payment.example.invalid/link'
+              WHERE id = {order_id};
+            """)
+            args = f"{order_id}, '{reference}', '{reference}', 15025"
+            sql = (f"SELECT id FROM public.confirm_website_order_payment_and_queue_delivery_v2("
+                   f"{args}, NULL, {ROLLOUT}, $${json.dumps(profiles)}$$::jsonb)") if snapshot_auto else (
+                   f"SELECT id FROM public.confirm_website_order_payment_v1({args})")
+            self.assertEqual(self.query(role + sql), str(order_id))
+            self.assertEqual(self.query(role + sql), "")
+            self.assertEqual(self.state(order_id), "confirmed")
+            self.assertEqual(self.query(
+                f"SELECT state, failure_reason, attempts FROM public.website_delivery_jobs WHERE order_id = {order_id}"
+            ), "blocked|CUTOFF_EXPIRED|0")
+
+    def test_snapshot_v3_rejects_previous_small_box_for_103_ml(self):
+        prepared, snapshots = self.snapshot_fixture("invalid-v3-box")
+        # The final v3 threshold puts 103 ml in the medium box.
+        snapshots["checkout_parcel_snapshot"]["dimensions"].update(length_mm=100, width_mm=50, height_mm=20)
+        snapshots["checkout_parcel_snapshot"]["version"] = 3
+        key = "10000000-0000-4000-8000-000000000033"
+        with self.assertRaisesRegex(RuntimeError, "Invalid version 3 website parcel measurements"):
+            self.query(f"SET ROLE service_role; SELECT {self.snapshot_rpc(key, prepared, snapshots)}")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

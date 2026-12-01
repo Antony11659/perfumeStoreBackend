@@ -51,11 +51,14 @@ import {
           ).length > 1;
 
           const secret = websiteOzonPayEnabled ? requireWebsitePaymentTokenSecret() : undefined;
-          const response =
-            await createWebsiteOrder(
-              request.body,
-              duplicateKey ? [] : request.headers["idempotency-key"]
-            );
+          const key = duplicateKey ? [] : request.headers["idempotency-key"];
+          let response;
+          if (request.body.delivery.quoteMode === "snapshot") {
+            const { createWebsiteOrderWithDeliverySnapshots } = await import("./websiteDynamicDeliveryService.js");
+            response = await createWebsiteOrderWithDeliverySnapshots(request.body, key, { requireRollout: true });
+          } else {
+            response = await createWebsiteOrder(request.body, key);
+          }
           if (!websiteOzonPayEnabled) return reply.code(201).send(response);
 
           const orderId = response?.success === true ? response.order?.id : undefined;

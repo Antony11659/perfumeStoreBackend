@@ -296,13 +296,22 @@ export const addressSuggestionsSchema = {
   };
   
   
+  const dynamicCheckoutErrorSchema = {
+    type: "object",
+    properties: {
+      success: { type: "boolean" },
+      code: { type: "string" },
+      message: { type: "string" },
+    },
+  };
+
   export const deliveryCheckoutSchema = {
     tags: ["Website Delivery"],
   
     summary: "Calculate Ozon delivery",
   
     description:
-      "Checks parcel availability for the selected Ozon pickup point and calculates delivery conditions.",
+      "Supply declaredValue for legacy fixed-parcel checkout, or supply items and optional promoCode for gated basket-based checkout. Basket pricing and parcel specifications are resolved by the server.",
   
     body: {
       type: "object",
@@ -310,7 +319,10 @@ export const addressSuggestionsSchema = {
       required: [
         "phone",
         "deliveryPointId",
-        "declaredValue",
+      ],
+      oneOf: [
+        { required: ["declaredValue"], not: { anyOf: [{ required: ["items"] }, { required: ["promoCode"] }] } },
+        { required: ["items"], not: { required: ["declaredValue"] } },
       ],
   
       additionalProperties: false,
@@ -330,6 +342,17 @@ export const addressSuggestionsSchema = {
           type: "number",
           exclusiveMinimum: 0,
         },
+        items: {
+          type: "array", minItems: 1, maxItems: 1000,
+          items: {
+            type: "object", required: ["variantId", "quantity"], additionalProperties: false,
+            properties: {
+              variantId: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+              quantity: { type: "integer", minimum: 1, maximum: 1000 },
+            },
+          },
+        },
+        promoCode: { type: ["string", "null"] },
       },
     },
   
@@ -371,6 +394,18 @@ export const addressSuggestionsSchema = {
                   customerDeliveryPrice: {
                     type: "number",
                   },
+                  parcelCalculationVersion: { type: "integer", enum: [3] },
+                  declaredValue: { type: "number" },
+                  dimensions: {
+                    type: "object",
+                    required: ["length_mm", "width_mm", "height_mm", "weight_g"],
+                    properties: {
+                      length_mm: { type: "integer" },
+                      width_mm: { type: "integer" },
+                      height_mm: { type: "integer" },
+                      weight_g: { type: "integer" },
+                    },
+                  },
                 },
               },
   
@@ -387,18 +422,12 @@ export const addressSuggestionsSchema = {
         },
       },
   
+      409: dynamicCheckoutErrorSchema,
+      502: dynamicCheckoutErrorSchema,
+      503: dynamicCheckoutErrorSchema,
       400: {
-        type: "object",
-  
-        properties: {
-          success: {
-            type: "boolean",
-          },
-  
-          message: {
-            type: "string",
-          },
-        },
+        ...dynamicCheckoutErrorSchema,
+        description: "Invalid checkout request or WEBSITE_PARCEL_MANUAL_ORDER_REQUIRED for baskets above 1350 ml.",
       },
   
       500: {

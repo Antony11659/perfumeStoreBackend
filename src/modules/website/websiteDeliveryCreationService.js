@@ -5,6 +5,7 @@ import {
   OZON_STANDARD_PARCEL_DESCRIPTION,
   OZON_WEBSITE_SHIPMENT_METHOD_ID,
   ozonDeliveryRequest,
+  parseOzonQuoteKopecks,
 } from "../delivery/ozon/ozonDeliveryService.js";
 
 // Approve a variant only after verifying one packed unit fits the standard parcel.
@@ -87,7 +88,49 @@ function futureCutoff(value) {
   return typeof value === "string" && Date.parse(value) > Date.now();
 }
 
-async function prepareDeliveryBody(order, delivery, job) {
+function snapshotPosting(order, delivery, items, subtotal) {
+  const parcel = delivery.checkout_parcel_snapshot;
+  const quote = delivery.quote_snapshot;
+  if (![2, 3].includes(parcel?.version) || quote?.version !== 1 || !Array.isArray(parcel.items) ||
+      parcel.items.length === 0 || !parcel.dimensions || Object.keys(parcel.dimensions).length !== 4 ||
+      !["length_mm", "width_mm", "height_mm", "weight_g"].every((field) =>
+        Number.isSafeInteger(parcel.dimensions[field]) && parcel.dimensions[field] > 0)) {
+    throw blocked("The saved checkout parcel and quote snapshots are invalid");
+  }
+
+  const quantities = new Map();
+  for (const { variant_id, quantity } of items) {
+    quantities.set(variant_id, (quantities.get(variant_id) ?? 0) + quantity);
+  }
+  for (const item of parcel.items) {
+    const variantId = String(item?.variantId);
+    if (!Number.isSafeInteger(item?.variantId) || item.variantId <= 0 ||
+        !Number.isSafeInteger(item.quantity) || item.quantity <= 0 ||
+        ![3, 10, 20, 30, 50].includes(item.volumeMl) || quantities.get(variantId) !== item.quantity) {
+      throw blocked("The saved parcel allocation does not match the order items");
+    }
+    quantities.delete(variantId);
+  }
+  if (quantities.size) throw blocked("The saved parcel allocation does not match the order items");
+
+  if (!futureCutoff(quote.cutoffAt)) throw cutoffExpired("The saved quote cutoff is missing or expired");
+  const customerCharge = decimalKopecks(quote.customerDeliveryPrice);
+  if (quote.shipmentMethodId !== String(OZON_WEBSITE_SHIPMENT_METHOD_ID) ||
+      quote.pickupPointId !== String(delivery.delivery_point_id) || quote.currencyCode !== "RUB" ||
+      decimalKopecks(quote.declaredValue) !== subtotal ||
+      customerCharge === null || customerCharge !== decimalKopecks(order.delivery_price) ||
+      subtotal + customerCharge !== decimalKopecks(order.total) ||
+      decimalKopecks(quote.deliveryCost) === null || decimalKopecks(quote.insuranceCost) === null ||
+      !Number.isSafeInteger(quote.estimatedDeliveryDays) || quote.estimatedDeliveryDays < 0 ||
+      typeof quote.quotedAt !== "string" || !(Date.parse(quote.quotedAt) < Date.parse(quote.cutoffAt)) ||
+      Date.parse(quote.cutoffAt) !== Date.parse(delivery.cutoff_at)) {
+    throw blocked("The saved quote does not match the order or delivery");
+  }
+  // The SQL claim compares the two cutoff timestamps at PostgreSQL precision.
+  return { dimensions: parcel.dimensions, cutoff_at: quote.cutoffAt };
+}
+
+async function prepareDeliveryBody(order, delivery, job, useSnapshots) {
   const point = String(delivery.delivery_point_id ?? "");
   if (!/^[1-9]\d*$/.test(point) || !Number.isSafeInteger(Number(point))) {
     throw blocked("The saved Ozon pickup point ID is missing or invalid");
@@ -112,7 +155,7 @@ async function prepareDeliveryBody(order, delivery, job) {
     .select("variant_id::text,quantity,unit_price::text,line_total::text").eq("order_id", order.id)
     .abortSignal(AbortSignal.timeout(10000));
   if (error || !Array.isArray(items)) throw unavailable();
-  if (items.length !== 1 || items[0].quantity !== 1 || !approvedVariantIds.has(items[0].variant_id)) {
+  if (!useSnapshots && (items.length !== 1 || items[0].quantity !== 1 || !approvedVariantIds.has(items[0].variant_id))) {
     throw blocked("This order has no verified fit for the standard parcel. Review it manually.");
   }
   let sum = 0n;
@@ -137,8 +180,10 @@ async function prepareDeliveryBody(order, delivery, job) {
       shipment_method_id: OZON_WEBSITE_SHIPMENT_METHOD_ID,
       description: OZON_STANDARD_PARCEL_DESCRIPTION,
       declared_value: { amount: `${subtotal / 100n}.${String(subtotal % 100n).padStart(2, "0")}`, currency_code: "RUB" },
-      cutoff_at: delivery.cutoff_at,
-      dimensions: OZON_DEFAULT_PARCEL_DIMENSIONS,
+      ...(useSnapshots ? snapshotPosting(order, delivery, items, subtotal) : {
+        cutoff_at: delivery.cutoff_at,
+        dimensions: OZON_DEFAULT_PARCEL_DIMENSIONS,
+      }),
     }],
   };
 }
@@ -155,8 +200,19 @@ async function recordOutcome(orderId, key, state, errorCode, identifiers = {}, c
 }
 
 export async function createWebsiteDeliveryOrder(orderId, retry = false, job) {
+  return createDeliveryOrder(orderId, retry, job, false);
+}
+
+// The snapshot worker only starts fresh claims. Explicit recovery uses no lease.
+export async function createWebsiteDeliveryOrderFromSnapshots(orderId, retry = false, job) {
+  if (retry && job) throw conflict();
+  return createDeliveryOrder(orderId, retry, job, true);
+}
+
+async function createDeliveryOrder(orderId, retry, job, useSnapshots) {
   const { data: order, error: orderError } = await supabase.from("website_orders")
-    .select("id,order_number,customer_name,phone,subtotal::text,status,payment_state")
+    .select("id,order_number,customer_name,phone,subtotal::text,status,payment_state" +
+      (useSnapshots ? ",delivery_price::text,total::text" : ""))
     .eq("id", orderId).abortSignal(AbortSignal.timeout(10000)).maybeSingle();
   if (orderError) throw unavailable();
   if (!order) throw deliveryError(404, "ORDER_NOT_FOUND", "Website order not found");
@@ -165,7 +221,8 @@ export async function createWebsiteDeliveryOrder(orderId, retry = false, job) {
   }
 
   const { data: delivery, error: deliveryErrorResult } = await supabase.from("website_order_deliveries")
-    .select("provider,delivery_type,delivery_point_id,cutoff_at,status,external_order_number,external_posting_number,creation_key,creation_body,creation_state")
+    .select("provider,delivery_type,delivery_point_id,cutoff_at,status,external_order_number,external_posting_number,creation_key,creation_body,creation_state" +
+      (useSnapshots ? ",checkout_parcel_snapshot,quote_snapshot" : ""))
     .eq("order_id", orderId).abortSignal(AbortSignal.timeout(10000)).maybeSingle();
   if (deliveryErrorResult) throw unavailable();
   if (!delivery || delivery.provider !== "ozon" || delivery.delivery_type !== "pvz") {
@@ -177,17 +234,21 @@ export async function createWebsiteDeliveryOrder(orderId, retry = false, job) {
   if (retry ? !["unknown", "retryable"].includes(delivery.creation_state) : delivery.creation_state !== null) {
     throw conflict();
   }
-  const body = retry ? delivery.creation_body : JSON.stringify(await prepareDeliveryBody(order, delivery, job));
+  const prepared = !retry || useSnapshots ? await prepareDeliveryBody(order, delivery, job, useSnapshots) : null;
+  const body = retry ? delivery.creation_body : JSON.stringify(prepared);
   const payload = JSON.parse(body);
   const [posting] = payload.postings;
   if (!futureCutoff(posting.cutoff_at)) throw blocked("The saved attempt has an expired cutoff. Reconcile with Ozon before proceeding.");
 
   job?.assertActive();
   const key = retry ? delivery.creation_key : randomUUID();
-  const claimRpc = job ? "claim_website_delivery_for_job_v1" : "claim_website_delivery_creation_v1";
+  const claimRpc = job
+    ? (useSnapshots ? "claim_website_delivery_for_job_v2" : "claim_website_delivery_for_job_v1")
+    : (useSnapshots ? "claim_website_delivery_creation_v2" : "claim_website_delivery_creation_v1");
   const { data: claim, error: claimError } = await supabase.rpc(claimRpc, {
     p_order_id: orderId, p_key: key, p_body: body,
     ...(job ? { p_lease_token: job.token, p_start_at: job.startAt } : { p_retry: retry }),
+    ...(job && useSnapshots && { p_approved_profiles: job.approvedProfiles }),
   }).abortSignal(AbortSignal.timeout(10000));
   if (claimError || !Array.isArray(claim)) throw unavailable();
   if (!claim.length) throw conflict();
@@ -225,13 +286,24 @@ export async function createWebsiteDeliveryOrder(orderId, retry = false, job) {
       checkoutDiagnostics.category = "invalid_provider_response";
       throw unavailable();
     }
+    if (useSnapshots) {
+      if (result.posting.cutoff_at !== undefined && !futureCutoff(result.posting.cutoff_at)) {
+        throw blocked("Ozon checkout returned an unusable cutoff");
+      }
+      const deliveryCost = BigInt(parseOzonQuoteKopecks(result.posting.estimated_delivery_cost));
+      const insuranceCost = BigInt(parseOzonQuoteKopecks(result.posting.estimated_insurance_cost));
+      const quote = delivery.quote_snapshot;
+      if (deliveryCost !== decimalKopecks(quote.deliveryCost) || insuranceCost !== decimalKopecks(quote.insuranceCost)) {
+        throw deliveryError(422, "MERCHANT_QUOTE_CHANGED", "Ozon delivery or insurance estimate changed. Review before dispatch.");
+      }
+    }
     if (!futureCutoff(posting.cutoff_at)) throw cutoffExpired("The saved delivery cutoff expired during checkout", job);
   } catch (error) {
     if (error?.statusCode !== 422 || checkoutDiagnostics.providerError) {
       await logOzonFailure("checkout", checkoutDiagnostics, error).catch(() => {});
     }
     await recordOutcome(orderId, key, claim[0].previous_state === "unknown" ? "unknown" : "retryable",
-      "CHECKOUT_FAILED", undefined, claimedAt);
+      error?.code === "MERCHANT_QUOTE_CHANGED" ? error.code : "CHECKOUT_FAILED", undefined, claimedAt);
     if (error?.statusCode === 422) throw error;
     throw deliveryError(502, "CHECKOUT_FAILED", "Ozon shipment checkout could not be confirmed");
   }
@@ -244,8 +316,8 @@ export async function createWebsiteDeliveryOrder(orderId, retry = false, job) {
       idempotencyKey: key,
       signal: AbortSignal.timeout(10000),
       diagnostics: createDiagnostics,
-      beforeRequest: job && (() => {
-        job.assertActive();
+      beforeRequest: (job || useSnapshots) && (() => {
+        job?.assertActive();
         if (!futureCutoff(posting.cutoff_at)) throw cutoffExpired("The saved delivery cutoff expired before creation", job);
       }),
     });
@@ -262,8 +334,9 @@ export async function createWebsiteDeliveryOrder(orderId, retry = false, job) {
     identifiers = { external_order_number: result.order_number, external_posting_number: returnedPosting.posting_number };
   } catch (error) {
     await logOzonFailure("create", createDiagnostics, error).catch(() => {});
-    if (job && !createDiagnostics.requestStarted) {
-      await recordOutcome(orderId, key, "retryable", "CREATE_NOT_SENT", undefined, claimedAt);
+    if ((job || useSnapshots) && !createDiagnostics.requestStarted) {
+      await recordOutcome(orderId, key, claim[0].previous_state === "unknown" ? "unknown" : "retryable",
+        "CREATE_NOT_SENT", undefined, claimedAt);
       if (error?.statusCode === 422) throw error;
       throw deliveryError(502, "CREATE_NOT_SENT", "Ozon shipment creation was not sent");
     }

@@ -108,6 +108,11 @@ export const createWebsiteOrderSchema = {
             minLength: 1,
           },
 
+          quoteMode: {
+            type: "string",
+            enum: ["snapshot"],
+            description: "Opt in to gated basket-based delivery and atomic parcel and quote snapshot persistence. Preserve on idempotent retry.",
+          },
         },
       },
 
@@ -225,6 +230,7 @@ export const createWebsiteOrderSchema = {
 
     400: {
       type: "object",
+      description: "Invalid checkout request, including WEBSITE_PARCEL_MANUAL_ORDER_REQUIRED for snapshot baskets above 1350 ml.",
 
       properties: {
 
@@ -253,6 +259,15 @@ export const createWebsiteOrderSchema = {
       properties: {
         success: { type: "boolean" },
         code: { type: "string", enum: ["IDEMPOTENCY_KEY_CONFLICT", "ORDER_IN_PROGRESS", "WEBSITE_PERFUME_ARCHIVED"] },
+        message: { type: "string" },
+      },
+    },
+
+    502: {
+      type: "object",
+      properties: {
+        success: { type: "boolean" },
+        code: { type: "string" },
         message: { type: "string" },
       },
     },

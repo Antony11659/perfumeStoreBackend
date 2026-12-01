@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createClient } from "@supabase/supabase-js";
+import { verifyDynamicCheckoutFixture } from "./websiteDynamicCheckoutFixture.js";
 
 // Run explicitly with RUN_PAYMENT_POSTGREST_TEST=1. No application modules or dotenv are loaded.
 test("website payment over disposable PostgREST", {
@@ -284,6 +285,44 @@ test("website payment over disposable PostgREST", {
       FROM public.website_orders WHERE order_number = 'stage-2-fixture';
     `), "1");
     t.diagnostic(`Stage 2 stored response: ${JSON.stringify(created.response)}; replay identical; payment columns NULL.`);
+
+    await t.test("dynamic checkout over the same disposable PostgREST", async (t) => {
+      const probe = await service.rpc("website_dynamic_checkout_ready_v1", {
+        p_snapshot_start_at: "2026-01-01T00:00:00Z",
+      });
+      assert.equal(probe.error?.code, "PGRST202");
+      for (const migration of [
+        "20261120000000_website_delivery_creation.sql",
+        "20261123000000_website_delivery_jobs.sql",
+        "20261201000000_website_delivery_snapshots.sql",
+        "20261201010000_website_delivery_snapshot_claim.sql",
+        "20261201020000_website_delivery_snapshot_automation.sql",
+        "20261201030000_website_dynamic_checkout.sql",
+      ]) sql(read(`supabase/migrations/${migration}`));
+      sql(`
+        ALTER TABLE public.website_orders ALTER COLUMN created_at SET DEFAULT now();
+        CREATE TABLE public.perfumes (id bigint PRIMARY KEY, is_archived boolean NOT NULL, name text NOT NULL);
+        CREATE TABLE public.perfume_variants (
+          id bigint PRIMARY KEY, perfume_id bigint REFERENCES public.perfumes(id), volume_ml integer
+        );
+        CREATE TABLE public.prices (volume_ml integer PRIMARY KEY, website_price numeric, discount_price numeric);
+        CREATE TABLE public.promo_codes (id bigint PRIMARY KEY, code text, is_active boolean);
+        GRANT SELECT ON public.perfumes, public.perfume_variants, public.prices, public.promo_codes TO service_role;
+        INSERT INTO public.perfumes VALUES (1, false, 'Fixture perfume');
+        INSERT INTO public.perfume_variants VALUES (1, 1, 3), (201, 1, 3), (202, 1, 10), (203, 1, 50), (204, 1, 30);
+        ALTER TABLE public.website_order_items ADD FOREIGN KEY (variant_id) REFERENCES public.perfume_variants(id);
+        INSERT INTO public.prices VALUES (3, 100, 80), (10, 200, 160), (30, 300, 240), (50, 500, 400);
+        INSERT INTO public.promo_codes VALUES (1, 'PROMO', true);
+        NOTIFY pgrst, 'reload schema';
+      `);
+      await waitFor("dynamic checkout schema reload", async () => {
+        const reply = await service.rpc("website_dynamic_checkout_ready_v1", {
+          p_snapshot_start_at: "2026-01-01T00:00:00Z",
+        });
+        assert.equal(data(reply), true);
+      });
+      await verifyDynamicCheckoutFixture(t, service, sql);
+    });
   } finally {
     // Discover only our own labeled containers, including one created before a failed start.
     const owned = docker(["ps", "-aq", "--filter", `label=${label}`]).split("\n").filter(Boolean);

@@ -729,6 +729,7 @@ export async function findOzonDeliveryPointAtLocation(
 export async function checkOzonDeliveryPointAvailability({
   deliveryPointId,
   declaredValue,
+  strictResponse = false,
   dimensions =
     OZON_DEFAULT_PARCEL_DIMENSIONS,
 }) {
@@ -802,9 +803,18 @@ export async function checkOzonDeliveryPointAvailability({
   }
 
 
+  if (strictResponse && (!Array.isArray(data?.results) || data.results.length !== 1)) {
+    throw invalidDeliveryQuote();
+  }
+
   const result =
     data.results?.[0];
 
+  if (strictResponse && (!result || typeof result !== "object" || Array.isArray(result) ||
+      (!result.error && result.delivery_point_id !== deliveryPointId &&
+        result.delivery_point_id !== String(deliveryPointId)))) {
+    throw invalidDeliveryQuote();
+  }
 
   if (!result) {
     throw new Error(
@@ -841,11 +851,29 @@ export async function checkOzonDeliveryPointAvailability({
 // Calculate Ozon delivery conditions
 // --------------------------------------------------
 
+function invalidDeliveryQuote() {
+  return Object.assign(new Error("Invalid Ozon Delivery quote response"), { statusCode: 502 });
+}
+
+export function parseOzonQuoteKopecks(money) {
+  const { amount, currency_code: currency } = money ?? {};
+  if ((typeof amount !== "string" && typeof amount !== "number") ||
+      !/^\d+(?:\.\d{1,2})?$/.test(String(amount)) ||
+      (currency !== undefined && currency !== "RUB")) {
+    throw invalidDeliveryQuote();
+  }
+  const [whole, fraction = ""] = String(amount).split(".");
+  const kopecks = Number(whole + fraction.padEnd(2, "0"));
+  if (!Number.isSafeInteger(kopecks)) throw invalidDeliveryQuote();
+  return kopecks;
+}
+
 export async function checkoutOzonDelivery({
   phone,
   deliveryPointId,
   declaredValue,
   cutoffAt,
+  strictResponse = false,
   dimensions =
     OZON_DEFAULT_PARCEL_DIMENSIONS,
 }) {
@@ -969,9 +997,17 @@ export async function checkoutOzonDelivery({
   }
 
 
+  if (strictResponse && (!Array.isArray(data?.results) || data.results.length !== 1)) {
+    throw invalidDeliveryQuote();
+  }
+
   const result =
     data.results?.[0];
 
+  if (strictResponse && (!result || typeof result !== "object" || Array.isArray(result) ||
+      (result.request_id !== undefined && result.request_id !== 1))) {
+    throw invalidDeliveryQuote();
+  }
 
   if (!result) {
     throw new Error(
@@ -994,6 +1030,22 @@ export async function checkoutOzonDelivery({
   const posting =
     result.posting;
 
+  if (strictResponse) {
+    const days = posting?.estimated_delivery_days;
+    const cutoff = posting?.cutoff_at;
+    if (!Number.isSafeInteger(days) || days < 0 || typeof cutoff !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(cutoff) ||
+        !(Date.parse(cutoff) > Date.now())) {
+      throw invalidDeliveryQuote();
+    }
+    return {
+      available: true,
+      deliveryCost: parseOzonQuoteKopecks(posting.estimated_delivery_cost) / 100,
+      insuranceCost: parseOzonQuoteKopecks(posting.estimated_insurance_cost) / 100,
+      estimatedDeliveryDays: days,
+      cutoffAt: cutoff,
+    };
+  }
 
   return {
     available:
@@ -1025,4 +1077,4 @@ export async function checkoutOzonDelivery({
         ?.cutoff_at ??
       null,
   };
-}  
+}

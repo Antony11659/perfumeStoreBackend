@@ -29,6 +29,10 @@ function route(enabled, approvedVariants) {
 }
 
 const expectedDimensions = { weight_g: 60, length_mm: 100, width_mm: 50, height_mm: 20 };
+const snapshotCheckoutAmounts = {
+  estimated_delivery_cost: { amount: "94.25", currency_code: "RUB" },
+  estimated_insurance_cost: { amount: "10.00", currency_code: "RUB" },
+};
 
 await test("website delivery calculation uses the standard parcel for availability and checkout", async (t) => {
   const checkout = moduleUrl((await source("website/websiteDeliveryService.js"))
@@ -87,7 +91,7 @@ function success(payload) {
 async function setup(t, {
   enabled = "true", orderFields = {}, deliveryFields = {}, onOAuth, onCheckout, onCreate, rejectSave, rejectClaim,
   approvedVariants = "42", items = [{ variant_id: "42", quantity: 1, unit_price: "150.20", line_total: "150.20" }],
-  automatic = false,
+  automatic = false, snapshot = false, snapshotPolling = false,
 } = {}) {
   const order = {
     id: automatic ? "11" : 11, order_number: "LDP-SYNTHETIC", status: "paid", payment_state: "confirmed",
@@ -105,12 +109,14 @@ async function setup(t, {
   const claimKeys = [];
   const creates = [];
   const checked = [];
+  const reads = [];
   const finished = [];
   let leaseToken;
   globalThis.shipmentFixture = {
     from(table) {
       return {
         select() {
+          reads.push(table);
           return { eq(column, id) {
             assert.equal(id, order.id);
             assert.equal(column, table === "website_orders" ? "id" : "order_id");
@@ -143,22 +149,27 @@ async function setup(t, {
       };
     },
     rpc(name, args) {
-      if (name === "claim_website_delivery_job_v1") {
+      if (name === "claim_website_delivery_job_v1" || name === "claim_website_delivery_job_v2") {
         assert.ok(automatic);
+        assert.equal(name, snapshot || snapshotPolling ? "claim_website_delivery_job_v2" : "claim_website_delivery_job_v1");
         assert.equal(leaseToken, undefined);
         leaseToken = args.p_lease_token;
-        return { async abortSignal() { return { data: [{ order_id: order.id }], error: null }; } };
+        return { async abortSignal() {
+          return { data: [{ order_id: order.id, shipment_mode: snapshot ? "snapshot" : "pilot" }], error: null };
+        } };
       }
       assert.equal(args.p_order_id, order.id);
       if (automatic) assert.equal(args.p_lease_token, leaseToken);
       if (name === "finish_website_delivery_job_v1") {
         finished.push(args.p_reason);
         const data = saved.creation_state === "created" ? "completed" :
-          ["CREATE_OUTCOME_UNKNOWN", "SHIPMENT_CONFLICT", "CUTOFF_EXPIRED"].includes(args.p_reason)
+          ["CREATE_OUTCOME_UNKNOWN", "SHIPMENT_CONFLICT", "CUTOFF_EXPIRED", "MERCHANT_QUOTE_CHANGED"].includes(args.p_reason)
             ? "blocked" : "failed";
         return { async abortSignal() { return { data, error: null }; } };
       }
-      assert.equal(name, automatic ? "claim_website_delivery_for_job_v1" : "claim_website_delivery_creation_v1");
+      assert.equal(name, snapshot ? (automatic ? "claim_website_delivery_for_job_v2" : "claim_website_delivery_creation_v2") :
+        automatic ? "claim_website_delivery_for_job_v1" : "claim_website_delivery_creation_v1");
+      if (snapshot && automatic) assert.deepEqual(args.p_approved_profiles, workerProfiles);
       return { async abortSignal() {
         calls.push("claim");
         if (rejectClaim) return { data: null, error: { code: "fixture-claim-missing" } };
@@ -193,10 +204,12 @@ async function setup(t, {
     assert.equal(options.headers.Authorization, "Bearer fixture-bearer");
     if (path === "/v1/order/checkout") {
       assert.equal(saved.creation_state, "creating");
-      assert.deepEqual(saved.parcel, { ...expectedDimensions, description: "Perfume" });
+      assert.deepEqual(saved.parcel, {
+        ...(snapshot ? saved.checkout_parcel_snapshot.dimensions : expectedDimensions), description: "Perfume",
+      });
       calls.push("checkout");
       checked.push(payload);
-      return onCheckout?.() ?? Response.json({ results: [{ request_id: 1, posting: {} }] });
+      return onCheckout?.() ?? Response.json({ results: [{ request_id: 1, posting: snapshot ? snapshotCheckoutAmounts : {} }] });
     }
     assert.equal(path, "/v1/order/create");
     calls.push("create");
@@ -212,8 +225,153 @@ async function setup(t, {
     method: "POST", url: `/website/orders/${orderId}/delivery/create`,
     headers: { "x-website-delivery-admin-key": key }, payload: body,
   });
-  return { app, request, saved, creates, checked, calls, claimKeys, order, finished };
+  const { createWebsiteDeliveryOrderFromSnapshots } = await import(moduleUrl(`
+    const process = { env: {} };
+    ${serviceSource}
+  `));
+  const createFromSnapshots = (retry) => createWebsiteDeliveryOrderFromSnapshots(order.id, retry);
+  return { app, request, saved, creates, checked, calls, claimKeys, order, finished, createFromSnapshots, reads };
 }
+
+const preciseCutoff = "2099-01-01T12:00:00.123456+03:00";
+
+function snapshotOptions(dimensions = expectedDimensions, allocation = [{ variantId: 1598, quantity: 1, volumeMl: 3 }]) {
+  const items = allocation.flatMap(({ variantId, quantity }) => Array.from({ length: quantity }, () => ({
+    variant_id: String(variantId), quantity: 1, unit_price: "150.20", line_total: "150.20",
+  })));
+  const subtotal = (items.length * 150.20).toFixed(2);
+  return {
+    snapshot: true, items,
+    orderFields: { subtotal, total: subtotal, delivery_price: "0.00" },
+    deliveryFields: {
+      cutoff_at: "2099-01-01T09:00:00.123456+00:00",
+      checkout_parcel_snapshot: { version: 2, items: allocation, dimensions },
+      quote_snapshot: {
+        version: 1, shipmentMethodId: "1020005033142790", pickupPointId: "12345", currencyCode: "RUB",
+        declaredValue: subtotal, deliveryCost: "94.25", insuranceCost: "10.00", customerDeliveryPrice: "0.00",
+        estimatedDeliveryDays: 2, quotedAt: "2098-12-31T12:00:00Z", cutoffAt: preciseCutoff,
+      },
+    },
+  };
+}
+
+for (const [dimensions, items] of [
+  [expectedDimensions, [{ variantId: 1598, quantity: 1, volumeMl: 3 }]],
+  [{ length_mm: 200, width_mm: 60, height_mm: 80, weight_g: 160 }, [
+    { variantId: 1598, quantity: 1, volumeMl: 3 }, { variantId: 1599, quantity: 2, volumeMl: 50 },
+  ]],
+  [{ length_mm: 400, width_mm: 100, height_mm: 120, weight_g: 260 }, [
+    { variantId: 1599, quantity: 5, volumeMl: 50 },
+  ]],
+]) {
+  await test(`staged creation uses the saved ${dimensions.length_mm} mm box without reading current catalog data`, async (t) => {
+    const f = await setup(t, snapshotOptions(dimensions, items));
+    assert.deepEqual(await f.createFromSnapshots(), { orderNumber: "ozon-order", postingNumber: "ozon-posting" });
+    assert.deepEqual(f.reads, ["website_orders", "website_order_deliveries", "website_order_items"]);
+    assert.deepEqual(f.calls, ["claim", "checkout", "create"]);
+    const create = JSON.parse(f.creates[0].body);
+    assert.equal(create.postings.length, 1);
+    const [{ description, posting_external_id, ...preflight }] = create.postings;
+    assert.equal(posting_external_id, "LDP-SYNTHETIC-1");
+    assert.deepEqual(f.checked[0].postings, [preflight]);
+    assert.deepEqual(preflight.dimensions, dimensions);
+    assert.equal(preflight.cutoff_at, preciseCutoff);
+    assert.equal(preflight.declared_value.amount, f.order.subtotal);
+    assert.equal(preflight.shipment_method_id, 1020005033142790);
+    assert.equal(f.saved.creation_state, "created");
+  });
+}
+
+for (const [name, mutate] of [
+  ["missing parcel", (o) => delete o.deliveryFields.checkout_parcel_snapshot],
+  ["missing quote", (o) => delete o.deliveryFields.quote_snapshot],
+  ["unsupported parcel version", (o) => { o.deliveryFields.checkout_parcel_snapshot.version = 1; }],
+  ["unsupported quote version", (o) => { o.deliveryFields.quote_snapshot.version = 2; }],
+  ["malformed dimensions", (o) => { o.deliveryFields.checkout_parcel_snapshot.dimensions = { weight_g: 60 }; }],
+  ["mismatched allocation", (o) => { o.deliveryFields.checkout_parcel_snapshot.items[0].quantity = 2; }],
+  ["wrong declared value", (o) => { o.deliveryFields.quote_snapshot.declaredValue = "151.20"; }],
+  ["wrong merchant method", (o) => { o.deliveryFields.quote_snapshot.shipmentMethodId = "1"; }],
+  ["wrong pickup point", (o) => { o.deliveryFields.quote_snapshot.pickupPointId = "123"; }],
+  ["wrong delivery type", (o) => { o.deliveryFields.delivery_type = "courier"; }],
+  ["wrong provider", (o) => { o.deliveryFields.provider = "other"; }],
+  ["expired cutoff", (o) => { o.deliveryFields.quote_snapshot.cutoffAt = "2001-01-01T00:00:00Z"; }],
+  ["unpaid order", (o) => { o.orderFields.status = "new"; }],
+]) {
+  await test(`staged creation rejects ${name} before claim or Ozon`, async (t) => {
+    const options = snapshotOptions();
+    mutate(options);
+    const f = await setup(t, options);
+    await assert.rejects(f.createFromSnapshots(), { statusCode: 422 });
+    assert.deepEqual(f.calls, []);
+  });
+}
+
+for (const [label, fields, code] of [
+  ["increased delivery", { estimated_delivery_cost: { amount: "95.25" } }, "MERCHANT_QUOTE_CHANGED"],
+  ["offsetting costs", {
+    estimated_delivery_cost: { amount: "95.25" }, estimated_insurance_cost: { amount: "9.00" },
+  }, "MERCHANT_QUOTE_CHANGED"],
+  ["missing cost", { estimated_delivery_cost: undefined }, "CHECKOUT_FAILED"],
+  ["malformed insurance", { estimated_insurance_cost: { amount: "-5.00" } }, "CHECKOUT_FAILED"],
+  ["expired preflight cutoff", { cutoff_at: "2001-01-01T00:00:00Z" }, "FULFILLMENT_BLOCKED"],
+]) {
+  await test(`snapshot preflight blocks dispatch for ${label}`, async (t) => {
+    const f = await setup(t, {
+      ...snapshotOptions(),
+      onCheckout: () => Response.json({ results: [{ posting: { ...snapshotCheckoutAmounts, ...fields } }] }),
+    });
+    await assert.rejects(f.createFromSnapshots(), { code });
+    assert.deepEqual(f.calls, ["claim", "checkout"]);
+    assert.equal(f.saved.creation_state, "retryable");
+    assert.equal(f.saved.creation_error, code === "MERCHANT_QUOTE_CHANGED" ? code : "CHECKOUT_FAILED");
+    assert.equal(f.order.delivery_price, "0.00");
+  });
+}
+
+await test("snapshot claims have one winner and recover only by exact replay of an unknown attempt", async (t) => {
+  const f = await setup(t, {
+    ...snapshotOptions(),
+    onCreate(payload, attempts) {
+      if (attempts === 1) throw new Error("fixture timeout");
+      return success(payload);
+    },
+  });
+  const outcomes = await Promise.allSettled([f.createFromSnapshots(), f.createFromSnapshots()]);
+  assert.deepEqual(outcomes.map(({ reason }) => reason.code).sort(), ["CREATE_OUTCOME_UNKNOWN", "SHIPMENT_CONFLICT"]);
+  assert.equal(f.saved.creation_state, "unknown");
+  assert.equal(f.creates.length, 1);
+  await f.createFromSnapshots(true);
+  assert.equal(f.creates[0].body, f.creates[1].body);
+  assert.equal(f.creates[0].headers["Idempotency-Key"], f.creates[1].headers["Idempotency-Key"]);
+  assert.equal(f.saved.creation_state, "created");
+});
+
+await test("a failed retry preflight preserves the unknown snapshot outcome", async (t) => {
+  let preflights = 0;
+  const f = await setup(t, {
+    ...snapshotOptions(),
+    onCheckout: () => Response.json({ results: [{ posting: ++preflights === 1 ? snapshotCheckoutAmounts : {} }] }),
+    onCreate() { throw new Error("fixture timeout"); },
+  });
+  await assert.rejects(f.createFromSnapshots(), { code: "CREATE_OUTCOME_UNKNOWN" });
+  await assert.rejects(f.createFromSnapshots(true), { code: "CHECKOUT_FAILED" });
+  assert.equal(f.saved.creation_state, "unknown");
+  assert.equal(f.creates.length, 1);
+});
+
+await test("snapshot dispatch checks cutoff after OAuth, before sending create", async (t) => {
+  let tokenRequests = 0;
+  const f = await setup(t, {
+    ...snapshotOptions(),
+    onOAuth() {
+      if (++tokenRequests === 2) t.mock.method(Date, "now", () => Date.parse(preciseCutoff) + 1);
+    },
+  });
+  await assert.rejects(f.createFromSnapshots(), { code: "FULFILLMENT_BLOCKED" });
+  assert.deepEqual(f.calls, ["claim", "checkout"]);
+  assert.equal(f.saved.creation_state, "retryable");
+  assert.equal(f.saved.creation_error, "CREATE_NOT_SENT");
+});
 
 await test("manual creation claims, checks matching checkout inputs, and saves linked Ozon references", async (t) => {
   const f = await setup(t);
@@ -507,7 +665,8 @@ await test("a logging failure still persists the uncertain creation outcome", as
   assert.equal(f.creates.length, 1);
   assert.equal(logger.mock.callCount(), 1);
 });
-async function runWorker(enabled = true) {
+const workerProfiles = [{ counts: [1, 0, 0, 0, 0], dimensions: expectedDimensions }];
+async function runWorker(enabled = true, snapshotEnabled = false) {
   const timers = [];
   const hooks = {};
   const logs = [];
@@ -524,7 +683,9 @@ async function runWorker(enabled = true) {
           "export const supabase = new Proxy({}, { get: (_, key) => globalThis.shipmentFixture[key] });"
         )))
         .replace('"./websiteOrdersService.js"', JSON.stringify(moduleUrl(
-          `export const getWebsiteDeliveryAutoStartAt = () => ${JSON.stringify(enabled ? "2026-11-23T15:00:00Z" : null)};`
+          `export const getWebsiteDeliveryAutoStartAt = () => ${JSON.stringify(enabled ? "2026-11-23T15:00:00Z" : null)};
+           export const getWebsiteSnapshotDeliveryAutoConfig = () => (${JSON.stringify(snapshotEnabled
+             ? { startAt: "2026-12-01T00:00:00Z", profiles: workerProfiles } : null)});`
         )))
         .replace('"./websiteDeliveryCreationService.js"', JSON.stringify(moduleUrl(`
           const process = { env: { OZON_WEBSITE_STANDARD_PARCEL_VARIANT_IDS: "422" } };
@@ -535,7 +696,7 @@ async function runWorker(enabled = true) {
       addHook(name, callback) { hooks[name] = callback; },
       log: { info(entry) { logs.push(entry); }, warn(entry) { logs.push(entry); } },
     });
-    if (enabled) {
+    if (enabled || snapshotEnabled) {
       await hooks.onListen();
       assert.equal(timers.length, 1);
       timers[0]();
@@ -595,3 +756,35 @@ await test("disabled automatic worker starts no poll and sends no request", asyn
   await runWorker(false);
   assert.deepEqual(f.calls, []);
 });
+
+await test("snapshot rollout routes a snapshot job without a pilot gate", async (t) => {
+  const f = await setup(t, { ...snapshotOptions(), automatic: true });
+  const [log] = await runWorker(false, true);
+  assert.equal(log.state, "completed");
+  assert.deepEqual(f.calls, ["claim", "checkout", "create"]);
+  assert.equal(f.saved.creation_state, "created");
+});
+
+await test("dual rollout keeps legacy jobs on the pilot claim", async (t) => {
+  const f = await setup(t, { automatic: true, snapshotPolling: true, items: standardItem });
+  const [log] = await runWorker(true, true);
+  assert.equal(log.state, "completed");
+  assert.deepEqual(f.calls, ["claim", "checkout", "create"]);
+});
+
+for (const [label, change, reason, calls] of [
+  ["invalid snapshot", { deliveryFields: {} }, "FULFILLMENT_BLOCKED", []],
+  ["merchant price change", { onCheckout: () => Response.json({
+    results: [{ posting: { ...snapshotCheckoutAmounts, estimated_delivery_cost: { amount: "95.25" } } }],
+  }) }, "MERCHANT_QUOTE_CHANGED", ["claim", "checkout"]],
+  ["unknown outcome", { onCreate() { throw new Error("fixture connection lost"); } },
+    "CREATE_OUTCOME_UNKNOWN", ["claim", "checkout", "create"]],
+]) {
+  await test(`snapshot worker handles ${label} without automatic retry or fixed parcel fallback`, async (t) => {
+    const f = await setup(t, { ...snapshotOptions(), ...change, automatic: true });
+    const [log] = await runWorker(false, true);
+    assert.equal(log.reason, reason);
+    assert.deepEqual(f.calls, calls);
+    assert.deepEqual(f.finished, [reason]);
+  });
+}

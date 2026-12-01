@@ -32,7 +32,8 @@ import {
       description: "Initiates payment when backend payment initiation is enabled. Send an empty request body. " +
         "The backend requires a valid, expiring, order-scoped payment token, reserves payment creation atomically, " +
         "and stores the provider result before returning the link. A link does not confirm payment. " +
-        "When initiation is disabled, a valid order ID returns HTTP 503.",
+        "When initiation is disabled, a valid order ID returns HTTP 503. " +
+        "Snapshot orders require an active checkout rollout, an eligible saved parcel, and at least 60 minutes remaining before cutoff.",
       params: {
         type: "object",
         required: ["orderId"],
@@ -79,7 +80,7 @@ import {
           401: "Missing, invalid, or expired payment token",
           403: "Token belongs to another order",
           404: "Order not found",
-          409: "Payment reservation denied for the current order or payment state",
+          409: "Payment reservation denied for the current order, payment state, or saved delivery eligibility",
           500: "Unexpected payment initialization failure",
           502: "Ozon returned an invalid order or an unexpected payment environment",
           503: "Payment initiation is disabled, required payment configuration is invalid, " +

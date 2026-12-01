@@ -10,6 +10,7 @@ import {
     phone,
     deliveryPointId,
     declaredValue,
+    dimensions,
   }) {
   
     /* =========================
@@ -86,7 +87,10 @@ import {
   
   
     const point =
-      points[0];
+      dimensions
+        ? points.find((entry) => entry?.delivery_point_id === numericDeliveryPointId ||
+          entry?.delivery_point_id === String(numericDeliveryPointId))
+        : points[0];
   
   
     if (
@@ -119,6 +123,7 @@ import {
           numericDeliveryPointId,
   
         declaredValue,
+        ...(dimensions && { dimensions, strictResponse: true }),
       });
   
   
@@ -178,6 +183,7 @@ import {
         declaredValue,
   
         cutoffAt,
+        ...(dimensions && { dimensions, strictResponse: true }),
       });
   
   

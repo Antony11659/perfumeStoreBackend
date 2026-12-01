@@ -28,6 +28,7 @@ const settlementSource = (await source("website/websiteOrdersService.js"))
   .replace('"../payment/ozon/ozonPayService.js"', JSON.stringify(provider));
 const service = moduleUrl(settlementSource);
 const rolloutStart = "2026-11-23T15:00:00Z";
+const profiles = [{ counts: [1, 0, 0, 0, 0], dimensions: { length_mm: 100, width_mm: 50, height_mm: 20, weight_g: 60 } }];
 const { createOzonPayNotificationSign, createOzonPayGetOrderStatusSign } = await import(provider);
 
 const ready = {
@@ -51,14 +52,17 @@ const routeSource = (await source("website/websitePaymentRoutes.js"))
   .replace('"./websitePaymentAccessToken.js"', JSON.stringify(token))
   .replace('"../payment/ozon/ozonPayService.js"', JSON.stringify(provider));
 
-async function setup(t, { row = ready, providerResponse = paid, commit, http, auto = false, startAt = rolloutStart } = {}) {
+async function setup(t, {
+  row = ready, providerResponse = paid, commit, http, auto = false, startAt = rolloutStart, snapshotEnv, snapshot = false, snapshotProfiles = profiles,
+} = {}) {
   const app = Fastify();
-  const routeService = auto ? moduleUrl(`
-    const process = { env: {
-      WEBSITE_OZON_DELIVERY_AUTO_CREATE_ENABLED: "true",
-      WEBSITE_OZON_DELIVERY_AUTO_CREATE_START_AT: ${JSON.stringify(startAt)},
-      OZON_WEBSITE_STANDARD_PARCEL_VARIANT_IDS: "422",
-    } };
+  const routeService = auto || snapshotEnv ? moduleUrl(`
+    const process = { env: ${JSON.stringify({
+      WEBSITE_OZON_DELIVERY_AUTO_CREATE_ENABLED: auto ? "true" : "false",
+      WEBSITE_OZON_DELIVERY_AUTO_CREATE_START_AT: startAt,
+      OZON_WEBSITE_STANDARD_PARCEL_VARIANT_IDS: auto ? "422" : "",
+      ...snapshotEnv,
+    })} };
     ${settlementSource}
   `) : service;
   const { default: routes } = await import(moduleUrl(
@@ -111,12 +115,16 @@ async function setup(t, { row = ready, providerResponse = paid, commit, http, au
       check(() => {
         assert.ok(signal instanceof AbortSignal);
         const queue = auto && startAt === rolloutStart;
-        assert.equal(name, queue
+        assert.equal(name, snapshot ? "confirm_website_order_payment_and_queue_delivery_v2" : queue
           ? "confirm_website_order_payment_and_queue_delivery_v1" : "confirm_website_order_payment_v1");
         assert.deepEqual(args, {
           p_order_id: ready.id, p_ozon_payment_id: ready.ozon_payment_id,
           p_order_number: ready.order_number, p_amount_kopecks: 125045,
-          ...(queue && { p_start_at: rolloutStart }),
+          ...(snapshot ? {
+            p_pilot_start_at: queue ? rolloutStart : null,
+            p_snapshot_start_at: rolloutStart,
+            p_approved_profiles: snapshotProfiles,
+          } : queue && { p_start_at: rolloutStart }),
         });
       });
       if (commit) return commit({ stored, setConfirmed, result });
@@ -151,7 +159,9 @@ async function setup(t, { row = ready, providerResponse = paid, commit, http, au
       payload: { ...payload, ...afterSigning },
     });
   }
-  return { send, calls, stored: () => stored, transitions: () => transitions };
+  const { getWebsiteOrderPaymentStatus } = await import(routeService);
+  return { send, calls, stored: () => stored, transitions: () => transitions,
+    status: () => getWebsiteOrderPaymentStatus(ready.id) };
 }
 
 function assertResponse(response, status) {
@@ -187,6 +197,51 @@ test("invalid rollout boundary leaves verified settlement on the existing RPC", 
   assertResponse(await fixture.send(), 200);
   assert.equal(fixture.transitions(), 1);
 });
+
+const enabledSnapshotEnv = {
+  WEBSITE_OZON_DELIVERY_SNAPSHOT_AUTO_CREATE_ENABLED: "true",
+  WEBSITE_OZON_DELIVERY_SNAPSHOT_AUTO_CREATE_START_AT: rolloutStart,
+  WEBSITE_OZON_DELIVERY_SNAPSHOT_APPROVED_PROFILES: JSON.stringify(profiles),
+};
+
+test("snapshot-gated webhook and payment checks settle only once without the pilot allowlist", async (t) => {
+  const fixture = await setup(t, { snapshotEnv: enabledSnapshotEnv, snapshot: true });
+  assert.equal(await fixture.status(), "paid");
+  assertResponse(await fixture.send(), 200);
+  assert.equal(await fixture.status(), "paid");
+  assert.equal(fixture.transitions(), 1);
+  assert.equal(fixture.calls.filter((call) => call === "rpc").length, 1);
+});
+
+test("valid dual rollout preserves the pilot boundary and fails closed on a queue RPC outage", async (t) => {
+  const fixture = await setup(t, {
+    auto: true, snapshotEnv: enabledSnapshotEnv, snapshot: true,
+    commit() { throw new Error("fixture queue unavailable"); },
+  });
+  assertResponse(await fixture.send(), 503);
+  assert.equal(fixture.transitions(), 0);
+  assert.deepEqual(fixture.calls, ["lookup", "provider", "rpc", "readback"]);
+});
+
+test("snapshot automation tolerates missing or malformed optional v2 profiles", async (t) => {
+  const fixture = await setup(t, {
+    snapshotEnv: { ...enabledSnapshotEnv, WEBSITE_OZON_DELIVERY_SNAPSHOT_APPROVED_PROFILES: "{" },
+    snapshot: true, snapshotProfiles: [],
+  });
+  assertResponse(await fixture.send(), 200);
+  assert.equal(fixture.transitions(), 1);
+});
+
+for (const [label, overrides, auto] of [
+  ["disabled gate", { WEBSITE_OZON_DELIVERY_SNAPSHOT_AUTO_CREATE_ENABLED: "false" }, false],
+  ["invalid date", { WEBSITE_OZON_DELIVERY_SNAPSHOT_AUTO_CREATE_START_AT: "2026-02-30T00:00:00Z" }, true],
+]) {
+  test(`snapshot configuration with ${label} preserves existing settlement`, async (t) => {
+    const fixture = await setup(t, { auto, snapshotEnv: { ...enabledSnapshotEnv, ...overrides } });
+    assertResponse(await fixture.send(), 200);
+    assert.equal(fixture.transitions(), 1);
+  });
+}
 
 for (const [name, options, changes, afterSigning, status, calls] of [
   ["invalid signature", {}, {}, { requestSign: "0".repeat(64) }, 401, []],

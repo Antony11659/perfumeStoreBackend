@@ -213,6 +213,25 @@ import {
             declaredValue,
           } = request.body;
   
+          if (request.body.items) {
+            const { estimateWebsiteCheckoutDelivery } = await import("./websiteDynamicDeliveryService.js");
+            const quote = await estimateWebsiteCheckoutDelivery(request.body);
+            return {
+              success: true,
+              available: true,
+              delivery: {
+                deliveryCost: quote.deliveryCost,
+                insuranceCost: quote.insuranceCost,
+                estimatedDeliveryDays: quote.estimatedDeliveryDays,
+                cutoffAt: quote.cutoffAt,
+                customerDeliveryPrice: quote.customerDeliveryPrice,
+                parcelCalculationVersion: quote.parcelCalculationVersion,
+                dimensions: quote.parcel.dimensions,
+                declaredValue: quote.declaredValue,
+              },
+              error: null,
+            };
+          }
   
           // First make sure this parcel can be
           // delivered to the selected Ozon PVZ.
@@ -313,9 +332,8 @@ import {
   
         } catch (error) {
   
-          request.log.error(
-            error
-          );
+          if (request.body.items) request.log.error({ statusCode: error.statusCode }, "Dynamic delivery estimate failed");
+          else request.log.error(error);
   
   
           const statusCode =
@@ -327,6 +345,7 @@ import {
             .code(statusCode)
             .send({
               success: false,
+              ...(request.body.items && { code: error.code }),
   
               message:
                 statusCode === 500

@@ -37,6 +37,7 @@ function normalizeWebsiteOrder(payload) {
     delivery: {
       provider: payload.delivery.provider,
       deliveryPointId: String(pointId),
+      ...(payload.delivery.quoteMode === "snapshot" && { quoteMode: "snapshot" }),
     },
     promoCode: payload.promoCode?.trim().toUpperCase() || null,
     items: payload.items.map(({ variantId, quantity }) => ({ variantId, quantity }))
@@ -49,13 +50,16 @@ function archivedPerfumeError() {
     "One or more perfumes are no longer available. Refresh your cart before checking out.");
 }
 
-async function persistWebsiteOrder(key, hash, prepared = null) {
+async function persistWebsiteOrder(key, hash, prepared = null, snapshots) {
+  // undefined uses v1. A v2 reservation explicitly sends null.
+  const useSnapshotRpc = snapshots !== undefined;
   let result;
   try {
-    result = await supabase.rpc("persist_website_order_v1", {
+    result = await supabase.rpc(useSnapshotRpc ? "persist_website_order_v2" : "persist_website_order_v1", {
       p_key: key,
       p_hash: hash,
       p_prepared: prepared,
+      ...(useSnapshotRpc && { p_snapshots: snapshots }),
     }).abortSignal(AbortSignal.timeout(10000));
     if (result.error) throw result.error;
   } catch (error) {
@@ -88,33 +92,8 @@ async function persistWebsiteOrder(key, hash, prepared = null) {
     "Order persistence is unavailable. Retry with the same idempotency key and request.");
 }
 
-export async function createWebsiteOrder(payload, idempotencyKey) {
-
-  if (idempotencyKey !== undefined && (
-    typeof idempotencyKey !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idempotencyKey) ||
-    idempotencyKey === "00000000-0000-0000-0000-000000000000"
-  )) {
-    throw orderRequestError(400, "IDEMPOTENCY_KEY_INVALID",
-      "Idempotency-Key must be a single non-nil UUID.");
-  }
-
-  // Compatibility rollout: missing headers get one key per HTTP request.
-  // Only clients that retain/send their key receive retry deduplication.
-  const key = idempotencyKey?.toLowerCase() || randomUUID();
-  const normalized = normalizeWebsiteOrder(payload);
-  const hash = createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
-  const completed = await persistWebsiteOrder(key, hash);
-  if (completed) return completed;
-
-  const {
-    customer,
-    delivery,
-    promoCode,
-    items,
-  } = normalized;
-
-
+// Shared catalog pricing for order creation and read-only delivery estimates.
+export async function resolveWebsiteBasket(items, promoCode) {
   // --------------------------------------------------
   // 1. Collect unique variant IDs
   // --------------------------------------------------
@@ -358,6 +337,51 @@ export async function createWebsiteOrder(payload, idempotencyKey) {
 
     });
 
+  return { calculatedItems, subtotal, pricingMode, normalizedPromoCode, variantMap };
+}
+
+
+export async function createWebsiteOrder(payload, idempotencyKey) {
+  return createWebsiteOrderInternal(payload, idempotencyKey);
+}
+
+// Internal entry point for the staged snapshot path. HTTP routes use createWebsiteOrder.
+export async function createWebsiteOrderWithSnapshots(payload, idempotencyKey, prepareSnapshotDelivery) {
+  if (typeof prepareSnapshotDelivery !== "function") {
+    throw new TypeError("Snapshot delivery preparation is required");
+  }
+  return createWebsiteOrderInternal(payload, idempotencyKey, prepareSnapshotDelivery);
+}
+
+async function createWebsiteOrderInternal(payload, idempotencyKey, prepareSnapshotDelivery) {
+
+  if (idempotencyKey !== undefined && (
+    typeof idempotencyKey !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idempotencyKey) ||
+    idempotencyKey === "00000000-0000-0000-0000-000000000000"
+  )) {
+    throw orderRequestError(400, "IDEMPOTENCY_KEY_INVALID",
+      "Idempotency-Key must be a single non-nil UUID.");
+  }
+
+  // Compatibility rollout: missing headers get one key per HTTP request.
+  // Only clients that retain/send their key receive retry deduplication.
+  const key = idempotencyKey?.toLowerCase() || randomUUID();
+  const normalized = normalizeWebsiteOrder(payload);
+  const hash = createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+  const completed = await persistWebsiteOrder(key, hash, null, prepareSnapshotDelivery ? null : undefined);
+  if (completed) return completed;
+
+  const {
+    customer,
+    delivery,
+    promoCode,
+    items,
+  } = normalized;
+
+
+  const fixedPricing = prepareSnapshotDelivery ? null : await resolveWebsiteBasket(items, promoCode);
+
 
   // --------------------------------------------------
   // 9. Calculate trusted delivery
@@ -399,7 +423,15 @@ export async function createWebsiteOrder(payload, idempotencyKey) {
     our delivery service.
   */
 
-  const calculatedDelivery =
+  const snapshotDelivery = prepareSnapshotDelivery
+    ? await prepareSnapshotDelivery({ phone: customer.phone, deliveryPointId: delivery.deliveryPointId, items, promoCode })
+    : null;
+  if (prepareSnapshotDelivery && !snapshotDelivery?.snapshots) {
+    throw new Error("Missing prepared delivery snapshots");
+  }
+  const { calculatedItems, subtotal, pricingMode, normalizedPromoCode } =
+    snapshotDelivery?.pricing ?? fixedPricing;
+  const calculatedDelivery = snapshotDelivery?.delivery ??
     await calculateWebsiteOzonDelivery({
       phone:
         customer.phone.trim(),
@@ -475,7 +507,7 @@ export async function createWebsiteOrder(payload, idempotencyKey) {
       external_posting_number: null,
       status: "calculated",
     },
-  });
+  }, snapshotDelivery?.snapshots);
 
 }
 
@@ -745,14 +777,65 @@ export async function getWebsiteOrderRaspivItems(
 const settlementUnavailable = () => orderRequestError(503, undefined, "Payment settlement is unresolved");
 const settlementConflict = () => orderRequestError(409, undefined, "Payment does not match an eligible order");
 
+function validWebsiteDeliveryStartAt(startAt) {
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(startAt ?? "") &&
+    Number.isFinite(Date.parse(startAt)) &&
+    new Date(startAt).toISOString() === startAt.replace("Z", ".000Z");
+}
+
 export function getWebsiteDeliveryAutoStartAt() {
   if (process.env.WEBSITE_OZON_DELIVERY_AUTO_CREATE_ENABLED !== "true") return null;
   const startAt = process.env.WEBSITE_OZON_DELIVERY_AUTO_CREATE_START_AT;
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(startAt ?? "") ||
-      !Number.isFinite(Date.parse(startAt)) ||
-      new Date(startAt).toISOString() !== startAt.replace("Z", ".000Z")) return null;
+  if (!validWebsiteDeliveryStartAt(startAt)) return null;
   const approved = (process.env.OZON_WEBSITE_STANDARD_PARCEL_VARIANT_IDS ?? "").split(",");
   return approved.some((id) => id.trim() === "422") ? startAt : null;
+}
+
+export function getWebsiteSnapshotDeliveryAutoConfig() {
+  if (process.env.WEBSITE_OZON_DELIVERY_SNAPSHOT_AUTO_CREATE_ENABLED !== "true") return null;
+  const startAt = process.env.WEBSITE_OZON_DELIVERY_SNAPSHOT_AUTO_CREATE_START_AT;
+  if (!validWebsiteDeliveryStartAt(startAt)) return null;
+
+  let profiles;
+  try {
+    profiles = JSON.parse(process.env.WEBSITE_OZON_DELIVERY_SNAPSHOT_APPROVED_PROFILES ?? "[]");
+  } catch {
+    profiles = [];
+  }
+  const fields = ["length_mm", "width_mm", "height_mm", "weight_g"];
+  // Optional v2 compatibility only. Version 3 does not read these profiles.
+  if (!Array.isArray(profiles) || !profiles.length || profiles.length > 1000 ||
+      !profiles.every((profile) => profile && Object.keys(profile).length === 2 &&
+        Array.isArray(profile.counts) && profile.counts.length === 5 &&
+        profile.counts.every((count) => Number.isSafeInteger(count) && count >= 0 && count <= 1000) &&
+        profile.counts.some((count) => count > 0) &&
+        profile.counts.reduce((sum, count) => sum + count, 0) <= 1000 &&
+        profile.dimensions && Object.keys(profile.dimensions).length === fields.length &&
+        fields.every((field) => Number.isSafeInteger(profile.dimensions[field]) &&
+          profile.dimensions[field] > 0 && profile.dimensions[field] <= 999999999))) profiles = [];
+  return { startAt, profiles };
+}
+
+function getWebsiteDynamicCheckoutConfig() {
+  return process.env.WEBSITE_OZON_DELIVERY_DYNAMIC_CHECKOUT_ENABLED === "true"
+    ? getWebsiteSnapshotDeliveryAutoConfig() : null;
+}
+
+export async function requireWebsiteDynamicCheckoutConfig() {
+  const unavailable = () => orderRequestError(503, "DYNAMIC_CHECKOUT_UNAVAILABLE",
+    "Dynamic website delivery is unavailable");
+  const config = getWebsiteDynamicCheckoutConfig();
+  if (!config) throw unavailable();
+  let result;
+  try {
+    result = await supabase.rpc("website_dynamic_checkout_ready_v1", {
+      p_snapshot_start_at: config.startAt,
+    }).abortSignal(AbortSignal.timeout(10000));
+  } catch {
+    throw unavailable();
+  }
+  if (result?.error || result?.data !== true) throw unavailable();
+  return config;
 }
 
 async function readWebsitePayment(column, value) {
@@ -811,7 +894,8 @@ async function confirmVerifiedWebsitePayment(order, status, amountKopecks) {
   let result;
   try {
     const websiteDeliveryAutoStartAt = getWebsiteDeliveryAutoStartAt();
-    const rpc = websiteDeliveryAutoStartAt
+    const snapshotAuto = getWebsiteSnapshotDeliveryAutoConfig();
+    const rpc = snapshotAuto ? "confirm_website_order_payment_and_queue_delivery_v2" : websiteDeliveryAutoStartAt
       ? "confirm_website_order_payment_and_queue_delivery_v1"
       : "confirm_website_order_payment_v1";
     result = await supabase.rpc(rpc, {
@@ -819,7 +903,11 @@ async function confirmVerifiedWebsitePayment(order, status, amountKopecks) {
       p_ozon_payment_id: order.ozon_payment_id,
       p_order_number: order.order_number,
       p_amount_kopecks: amountKopecks,
-      ...(websiteDeliveryAutoStartAt && { p_start_at: websiteDeliveryAutoStartAt }),
+      ...(snapshotAuto ? {
+        p_pilot_start_at: websiteDeliveryAutoStartAt,
+        p_snapshot_start_at: snapshotAuto.startAt,
+        p_approved_profiles: snapshotAuto.profiles,
+      } : websiteDeliveryAutoStartAt && { p_start_at: websiteDeliveryAutoStartAt }),
     }).abortSignal(AbortSignal.timeout(10000));
   } catch {
     // A thrown or timed-out response can follow a successful commit.
@@ -1074,8 +1162,12 @@ export async function createWebsiteOrderPayment(
 
   let reservation;
   try {
+    const checkout = getWebsiteDynamicCheckoutConfig();
     reservation = await supabase
-      .rpc("reserve_website_order_payment_v1", { p_order_id: orderId })
+      .rpc(checkout ? "reserve_website_order_payment_v2" : "reserve_website_order_payment_v1", {
+        p_order_id: orderId,
+        ...(checkout && { p_snapshot_start_at: checkout.startAt, p_approved_profiles: checkout.profiles }),
+      })
       .abortSignal(AbortSignal.timeout(10000));
   } catch {
     throw reservationUnavailable();
