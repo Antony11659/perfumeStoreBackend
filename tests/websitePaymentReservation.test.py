@@ -20,6 +20,7 @@ DELIVERY_SNAPSHOTS = MIGRATIONS / "20261201000000_website_delivery_snapshots.sql
 SNAPSHOT_CLAIM = MIGRATIONS / "20261201010000_website_delivery_snapshot_claim.sql"
 SNAPSHOT_AUTOMATION = MIGRATIONS / "20261201020000_website_delivery_snapshot_automation.sql"
 DYNAMIC_CHECKOUT = MIGRATIONS / "20261201030000_website_dynamic_checkout.sql"
+CUSTOMERS = MIGRATIONS / "20261202000000_website_customers.sql"
 ROLLOUT = "'2026-11-23T15:00:00Z'"
 FIRST_LEASE = "'00000000-0000-4000-8000-000000000010'"
 SECOND_LEASE = "'00000000-0000-4000-8000-000000000020'"
@@ -100,6 +101,16 @@ class PaymentReservationTest(unittest.TestCase):
         cls.run_tool(*cls.psql, "-f", SNAPSHOT_CLAIM)
         cls.run_tool(*cls.psql, "-f", SNAPSHOT_AUTOMATION)
         cls.run_tool(*cls.psql, "-f", DYNAMIC_CHECKOUT)
+        # Exercise the migration with broad Supabase-style default grants.
+        cls.query(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+            "GRANT ALL ON TABLES TO anon, authenticated, service_role"
+        )
+        cls.run_tool(*cls.psql, "-f", CUSTOMERS)
+        cls.query(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public "
+            "REVOKE ALL ON TABLES FROM anon, authenticated, service_role"
+        )
 
     @staticmethod
     def run_tool(tool, *args):
@@ -127,6 +138,80 @@ class PaymentReservationTest(unittest.TestCase):
 
     def claim(self, order_id):
         return self.query("SET ROLE service_role; " + self.claim_sql(order_id))
+
+    def test_customer_schema_and_phone_constraints(self):
+        phone = "+79990000001"
+        customer_id = self.query(
+            "SET ROLE service_role; INSERT INTO public.customers (name, phone) "
+            f"VALUES ('Fixture', '{phone}') RETURNING id"
+        )
+        self.assertRegex(customer_id, r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
+        self.assertEqual(self.query(
+            f"SET ROLE service_role; SELECT id FROM public.customers WHERE phone = '{phone}'"
+        ), customer_id)
+        self.assertEqual(self.query(
+            "SELECT (phone_verified_at IS NULL AND created_at IS NOT NULL AND "
+            f"updated_at = created_at) FROM public.customers WHERE id = '{customer_id}'"
+        ), "t")
+        for invalid in ("79990000001", "+89990000001", "+7999000000", "+799900000011",
+                        "+7 9990000001", "+7９990000001", "+79990000001\n"):
+            with self.subTest(phone=invalid), self.assertRaisesRegex(
+                RuntimeError, "customers_phone_canonical_check"
+            ):
+                self.query(f"INSERT INTO public.customers (phone) VALUES ('{invalid}')")
+        with self.assertRaisesRegex(RuntimeError, "customers_phone_key"):
+            self.query(f"INSERT INTO public.customers (phone) VALUES ('{phone}')")
+
+    def test_customer_order_foreign_key(self):
+        self.assertEqual(self.query(
+            "SELECT customer_id IS NULL FROM public.website_orders WHERE order_number = 'pre-migration'"
+        ), "t")
+        self.assertIn("(customer_id)", self.query(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' "
+            "AND tablename = 'website_orders' AND indexname = 'website_orders_customer_id_idx'"
+        ))
+        order_id = self.seed("customer-fk")
+        with self.assertRaisesRegex(RuntimeError, "website_orders_customer_id_fkey"):
+            self.query(
+                "UPDATE public.website_orders SET customer_id = gen_random_uuid() "
+                f"WHERE id = {order_id}"
+            )
+        customer_id = self.query(
+            "INSERT INTO public.customers (phone) VALUES ('+79990000002') RETURNING id"
+        )
+        self.query(
+            f"SET ROLE service_role; UPDATE public.website_orders SET customer_id = '{customer_id}' "
+            f"WHERE id = {order_id}"
+        )
+        with self.assertRaisesRegex(RuntimeError, "website_orders_customer_id_fkey"):
+            self.query(f"DELETE FROM public.customers WHERE id = '{customer_id}'")
+        self.assertEqual(self.query(
+            f"SELECT customer_id FROM public.website_orders WHERE id = {order_id}"
+        ), customer_id)
+
+    def test_customer_permissions(self):
+        self.assertEqual(self.query(
+            "SELECT relrowsecurity FROM pg_class WHERE oid = 'public.customers'::regclass"
+        ), "t")
+        for role in ("anon", "authenticated"):
+            for statement in (
+                "SELECT id, phone FROM public.customers",
+                "INSERT INTO public.customers (phone) VALUES ('+79990000003')",
+                "UPDATE public.customers SET name = 'Fixture'",
+                "DELETE FROM public.customers",
+                "SELECT customer_id FROM public.website_orders",
+            ):
+                with self.subTest(role=role, statement=statement), self.assertRaisesRegex(
+                    RuntimeError, "permission denied"
+                ):
+                    self.query(f"SET ROLE {role}; {statement}")
+        for statement in (
+            "INSERT INTO public.customers (phone, phone_verified_at) VALUES ('+79990000003', now())",
+            "UPDATE public.customers SET phone_verified_at = now()",
+            "DELETE FROM public.customers",
+        ):
+            with self.subTest(statement=statement), self.assertRaisesRegex(RuntimeError, "permission denied"):
+                self.query(f"SET ROLE service_role; {statement}")
 
     def state(self, order_id):
         return self.query(
@@ -232,7 +317,7 @@ class PaymentReservationTest(unittest.TestCase):
             "subtotal": 100, "deliveryPrice": 0, "total": 100, "status": "new",
         })
         self.assertEqual(self.query(
-            "SELECT ROW(payment_state, ozon_payment_id, payment_link) IS NULL "
+            "SELECT ROW(payment_state, ozon_payment_id, payment_link, customer_id) IS NULL "
             f"FROM public.website_orders WHERE id = {int(order['id'])}"
         ), "t")
         replay = json.loads(self.query(as_backend + rpc + ")"))
