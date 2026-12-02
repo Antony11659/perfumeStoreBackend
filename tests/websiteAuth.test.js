@@ -214,12 +214,42 @@ test("phone and IP buckets are independent and forwarded headers cannot bypass e
   assert.equal(db.calls.filter(({ name }) => name === "customers").length, 0);
 });
 
+test("both production origins can register, log in and log out with CORS", async (t) => {
+  const { app, send } = await fixture(t);
+  for (const storefrontOrigin of [origin, "https://www.ladeparfume.ru"]) {
+    const headers = { origin: storefrontOrigin };
+    for (const path of ["register", "login", "logout"]) {
+      const preflight = await app.inject({ method: "OPTIONS", url: `${prefix}/${path}`, headers: {
+        ...headers,
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "authorization,content-type",
+      } });
+      assert.equal(preflight.statusCode, 204);
+      assert.equal(preflight.headers["access-control-allow-origin"], storefrontOrigin);
+      assert.match(preflight.headers["access-control-allow-headers"], /authorization/i);
+      assert.match(preflight.headers["access-control-allow-headers"], /content-type/i);
+    }
+    const registration = await send("register", { headers, payload: { phone, pin } });
+    assert.equal(registration.statusCode, 204);
+    assert.equal(registration.headers["access-control-allow-origin"], storefrontOrigin);
+    const login = await send("login", { headers, payload: { phone, pin } });
+    const token = sessionToken(login);
+    assert.equal(login.headers["access-control-allow-origin"], storefrontOrigin);
+    const logout = await send("logout", { headers, token });
+    assert.equal(logout.statusCode, 204);
+    assert.equal(logout.headers["access-control-allow-origin"], storefrontOrigin);
+  }
+});
+
 test("origin, CORS, JSON and strict string inputs are checked before database calls", async (t) => {
   const { app, db, send } = await fixture(t);
   for (const path of ["register", "login", "logout"]) {
-    const rejected = await send(path, { headers: { origin: "https://sub.ladeparfume.ru" } });
-    assert.equal(rejected.statusCode, 403);
-    assert.equal(rejected.json().code, "AUTH_ORIGIN_REJECTED");
+    for (const rejectedOrigin of ["https://sub.ladeparfume.ru", "http://www.ladeparfume.ru",
+      "https://www.ladeparfume.ru.evil.example"]) {
+      const rejected = await send(path, { headers: { origin: rejectedOrigin } });
+      assert.equal(rejected.statusCode, 403);
+      assert.equal(rejected.json().code, "AUTH_ORIGIN_REJECTED");
+    }
   }
   const preflight = await app.inject({ method: "OPTIONS", url: `${prefix}/session`, headers: {
     origin, "access-control-request-method": "GET", "access-control-request-headers": "authorization",

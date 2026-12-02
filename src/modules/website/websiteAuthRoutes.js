@@ -2,7 +2,7 @@ import { isIP, SocketAddress } from "node:net";
 import { websiteAuthSchemas } from "./websiteAuthSchemas.js";
 import { createWebsiteAuthService, normalizeWebsiteAuthPhone, websiteAuthRateLimit } from "./websiteAuthService.js";
 
-const origin = "https://ladeparfume.ru";
+const allowedOrigins = new Set(["https://ladeparfume.ru", "https://www.ladeparfume.ru"]);
 
 function error(reply, status, code, message) {
   return reply.code(status).send({ code, message });
@@ -30,7 +30,7 @@ export default async function websiteAuthRoutes(fastify, { db, config, now = Dat
 
   fastify.addHook("onRequest", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
-    if (request.method === "POST" && request.headers.origin !== origin) {
+    if (request.method === "POST" && !allowedOrigins.has(request.headers.origin)) {
       return error(reply, 403, "AUTH_ORIGIN_REJECTED", "Storefront origin required.");
     }
     if (!auth) return error(reply, 503, "AUTH_UNAVAILABLE", "Authentication is temporarily unavailable.");
