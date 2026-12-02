@@ -19,6 +19,9 @@ import shopsRoutes from "./modules/perfumes/shopsRoutes.js";
 import pricingRoutes from "./modules/pricing/pricingRoutes.js";
 import promoRoutes from "./modules/promo/promoRoutes.js";
 import websiteOrdersRoutes from "./modules/website/websiteOrdersRoutes.js";
+import websiteAuthRoutes from "./modules/website/websiteAuthRoutes.js";
+import { websiteCustomerBearer } from "./modules/website/websiteAuthSchemas.js";
+import { readWebsiteAuthConfig } from "./modules/website/websiteAuthService.js";
 import websiteDeliveryRoutes from "./modules/website/websiteDeliveryRoutes.js";
 import websiteDeliveryCreationRoutes from "./modules/website/websiteDeliveryCreationRoutes.js";
 import websiteDeliveryWorker from "./modules/website/websiteDeliveryWorker.js";
@@ -70,7 +73,7 @@ await fastify.register(swagger, {
       description: "API for managing the perfume catalogue and ERP operations",
       version: "1.0.0",
     },
-    components: { securitySchemes: { erpBearer } },
+    components: { securitySchemes: { erpBearer, websiteCustomerBearer } },
     tags: [
       { name: "ERP", description: "Staff-only ERP endpoints" },
       {
@@ -161,6 +164,12 @@ fastify.register(promoRoutes, {
 
 fastify.register(websiteOrdersRoutes, {
   prefix: "/website",
+});
+
+await fastify.register(websiteAuthRoutes, {
+  prefix: "/website/auth",
+  db: supabase,
+  config: readWebsiteAuthConfig(process.env),
 });
 
 fastify.get("/health", async () => {

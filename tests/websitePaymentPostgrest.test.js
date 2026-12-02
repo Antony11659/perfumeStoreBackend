@@ -5,9 +5,12 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createClient } from "@supabase/supabase-js";
+import Fastify from "fastify";
+import websiteAuthRoutes from "../src/modules/website/websiteAuthRoutes.js";
+import { readWebsiteAuthConfig } from "../src/modules/website/websiteAuthService.js";
 import { verifyDynamicCheckoutFixture } from "./websiteDynamicCheckoutFixture.js";
 
-// Run explicitly with RUN_PAYMENT_POSTGREST_TEST=1. No application modules or dotenv are loaded.
+// Run explicitly with RUN_PAYMENT_POSTGREST_TEST=1. Uses injected fixture clients, not dotenv.
 test("website payment over disposable PostgREST", {
   skip: process.env.RUN_PAYMENT_POSTGREST_TEST !== "1",
   timeout: 120_000,
@@ -300,6 +303,7 @@ test("website payment over disposable PostgREST", {
         "20261201030000_website_dynamic_checkout.sql",
         "20261202000000_website_customers.sql",
         "20261202010000_website_order_customer_association.sql",
+        "20261202020000_website_customer_auth.sql",
       ]) sql(read(`supabase/migrations/${migration}`));
       sql(`
         ALTER TABLE public.website_orders ALTER COLUMN created_at SET DEFAULT now();
@@ -332,6 +336,60 @@ test("website payment over disposable PostgREST", {
       assert.equal(sql(`
         SELECT customer_id IS NULL FROM public.website_orders WHERE order_number = 'stage-2-fixture';
       `), "t");
+    });
+
+    await t.test("customer authentication through disposable PostgREST", async (t) => {
+      const config = readWebsiteAuthConfig({
+        NODE_ENV: "production",
+        WEBSITE_AUTH_PIN_PEPPERS: JSON.stringify({ fixture: randomBytes(32).toString("hex") }),
+        WEBSITE_AUTH_PIN_PEPPER_VERSION: "fixture",
+        WEBSITE_AUTH_RATE_LIMIT_KEY: randomBytes(32).toString("hex"),
+      });
+      const app = Fastify();
+      t.after(() => app.close());
+      await app.register(websiteAuthRoutes, { prefix: "/website/auth", db: service, config });
+      const payload = { phone: "+79990000000", pin: "012345" };
+      const send = (path, body, token) => app.inject({
+        method: path === "session" ? "GET" : "POST", url: `/website/auth/${path}`, payload: body,
+        headers: {
+          origin: "https://ladeparfume.ru", ...(token && { authorization: `Bearer ${token}` }),
+        },
+      });
+      const registration = await send("register", { ...payload, name: "Do not replace fixture name" });
+      assert.equal(registration.statusCode, 204, registration.body);
+      assert.equal((await send("register", { ...payload, pin: "999999" })).statusCode, 204);
+      const login = await send("login", payload);
+      assert.equal(login.statusCode, 200, login.body);
+      const { sessionToken } = login.json();
+      assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
+      assert.deepEqual(login.json(), { authenticated: true, sessionToken });
+      assert.equal(sql(`
+        SELECT count(*), bool_and(c.name = 'Fixture' AND c.phone_verified_at IS NULL
+          AND octet_length(s.token_hash) = 32 AND s.revoked_at IS NULL)
+        FROM public.customer_sessions s JOIN public.customers c ON c.id = s.customer_id
+        WHERE c.phone = '+79990000000';
+      `), "1|t");
+      assert.deepEqual((await send("session", undefined, sessionToken)).json(), { authenticated: true });
+      sql("UPDATE public.customer_sessions SET expires_at = now() + interval '1 day'");
+      const renewed = await send("session", undefined, sessionToken);
+      assert.deepEqual(renewed.json(), { authenticated: true });
+      assert.equal(sql("SELECT expires_at > now() + interval '89 days' FROM public.customer_sessions"), "t");
+      const logout = await send("logout", undefined, sessionToken);
+      assert.equal(logout.statusCode, 204, logout.body);
+      assert.equal(logout.body, "");
+      assert.deepEqual((await send("session", undefined, sessionToken)).json(), { authenticated: false });
+      assert.equal(sql("SELECT revoked_at IS NOT NULL FROM public.customer_sessions"), "t");
+      assert.equal((await send("login", { ...payload, pin: "999999" })).statusCode, 401);
+      assert.equal((await send("login", { ...payload, pin: "999999" })).statusCode, 401);
+      const limited = await send("login", payload);
+      assert.equal(limited.statusCode, 429);
+      assert.equal(limited.headers["retry-after"], "900");
+      for (const role of ["anon", "authenticated"]) {
+        const denied = await client(role).rpc("consume_website_auth_rate_limit_v1", {
+          p_bucket_key: "\\x" + "00".repeat(32), p_limit: 1, p_window_seconds: 10,
+        });
+        assert.equal(denied.error?.code, "42501");
+      }
     });
   } finally {
     // Discover only our own labeled containers, including one created before a failed start.
