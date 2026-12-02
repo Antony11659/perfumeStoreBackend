@@ -298,6 +298,8 @@ test("website payment over disposable PostgREST", {
         "20261201010000_website_delivery_snapshot_claim.sql",
         "20261201020000_website_delivery_snapshot_automation.sql",
         "20261201030000_website_dynamic_checkout.sql",
+        "20261202000000_website_customers.sql",
+        "20261202010000_website_order_customer_association.sql",
       ]) sql(read(`supabase/migrations/${migration}`));
       sql(`
         ALTER TABLE public.website_orders ALTER COLUMN created_at SET DEFAULT now();
@@ -322,6 +324,14 @@ test("website payment over disposable PostgREST", {
         assert.equal(data(reply), true);
       });
       await verifyDynamicCheckoutFixture(t, service, sql);
+      assert.equal(sql(`
+        SELECT count(*), count(DISTINCT o.customer_id)
+        FROM public.website_orders o JOIN public.customers c ON c.id = o.customer_id
+        WHERE c.phone = '+79990000000' AND c.phone_verified_at IS NULL;
+      `), "3|1");
+      assert.equal(sql(`
+        SELECT customer_id IS NULL FROM public.website_orders WHERE order_number = 'stage-2-fixture';
+      `), "t");
     });
   } finally {
     // Discover only our own labeled containers, including one created before a failed start.

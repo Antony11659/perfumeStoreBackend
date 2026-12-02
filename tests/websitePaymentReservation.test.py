@@ -21,6 +21,8 @@ SNAPSHOT_CLAIM = MIGRATIONS / "20261201010000_website_delivery_snapshot_claim.sq
 SNAPSHOT_AUTOMATION = MIGRATIONS / "20261201020000_website_delivery_snapshot_automation.sql"
 DYNAMIC_CHECKOUT = MIGRATIONS / "20261201030000_website_dynamic_checkout.sql"
 CUSTOMERS = MIGRATIONS / "20261202000000_website_customers.sql"
+CUSTOMER_ASSOCIATION = MIGRATIONS / "20261202010000_website_order_customer_association.sql"
+HISTORICAL_CUSTOMER_KEY = "72200000-0000-4000-8000-000000000001"
 ROLLOUT = "'2026-11-23T15:00:00Z'"
 FIRST_LEASE = "'00000000-0000-4000-8000-000000000010'"
 SECOND_LEASE = "'00000000-0000-4000-8000-000000000020'"
@@ -111,6 +113,13 @@ class PaymentReservationTest(unittest.TestCase):
             "ALTER DEFAULT PRIVILEGES IN SCHEMA public "
             "REVOKE ALL ON TABLES FROM anon, authenticated, service_role"
         )
+        prepared, _ = cls.snapshot_fixture("historical-customer-replay")
+        prepared["order"]["phone"] = "+79990007222"
+        cls.historical_customer_order = json.loads(cls.query(
+            "SET ROLE service_role; "
+            f"SELECT {cls.snapshot_rpc(HISTORICAL_CUSTOMER_KEY, prepared)}"
+        ))
+        cls.run_tool(*cls.psql, "-f", CUSTOMER_ASSOCIATION)
 
     @staticmethod
     def run_tool(tool, *args):
@@ -607,6 +616,112 @@ class PaymentReservationTest(unittest.TestCase):
             f"{sql_json(prepared)}, {sql_json(snapshots)})"
         )
 
+    def test_customer_association_and_contact_preservation(self):
+        first_key = "72300000-0000-4000-8000-000000000001"
+        returning_key = "72300000-0000-4000-8000-000000000002"
+        prepared, snapshots = self.snapshot_fixture("customer-first")
+        phone = "+79990007231"
+        contact = {"customer_name": "First name", "phone": "+7 (999) 000-72-31",
+                   "messenger": "@fixture", "city": "Fixture city",
+                   "address": "Fixture pickup", "comment": "Fixture note"}
+        prepared["order"].update(contact, customer_id="ignored even if malformed")
+        role = "SET ROLE service_role; "
+        self.assertEqual(self.query(role + f"SELECT {self.snapshot_rpc(first_key)}->>'outcome'"), "ready")
+        customer_row = f"SELECT to_jsonb(c) FROM public.customers c WHERE phone = '{phone}'"
+        self.assertEqual(self.query(customer_row), "")
+        legacy = (
+            f"public.persist_website_order_v1('{first_key}', repeat('a', 64), "
+            f"$${json.dumps(prepared)}$$)"
+        )
+        created = json.loads(self.query(role + f"SELECT {legacy}"))
+        self.assertEqual(created["outcome"], "created")
+        self.assertNotIn("customer_id", created["response"]["order"])
+        customer = json.loads(self.query(customer_row))
+        self.assertEqual(customer["name"], "First name")
+        self.assertIsNone(customer["phone_verified_at"])
+        order_id = created["response"]["order"]["id"]
+        saved = json.loads(self.query(f"SELECT to_jsonb(o) FROM public.website_orders o WHERE id = {order_id}"))
+        self.assertEqual({key: saved[key] for key in contact}, contact)
+        self.assertEqual(saved["customer_id"], customer["id"])
+        self.assertEqual(json.loads(self.query(role + f"SELECT {legacy}")),
+                         {"outcome": "completed", "response": created["response"]})
+        self.assertEqual(json.loads(self.query(customer_row)), customer)
+
+        self.query(f"UPDATE public.customers SET phone_verified_at = now() WHERE phone = '{phone}'")
+        verified = json.loads(self.query(customer_row))
+        prepared["order"].update(order_number="customer-returning", customer_name="New checkout name",
+                                 phone="79990007231", customer_id="00000000-0000-4000-8000-000000000099")
+        rpc = self.snapshot_rpc(returning_key, prepared, snapshots)
+        self.assertEqual(self.query(role + f"SELECT {rpc}->>'outcome'"), "created")
+        self.assertEqual(json.loads(self.query(customer_row)), verified)
+        self.assertEqual(self.query(
+            "SELECT customer_id, customer_name, phone FROM public.website_orders "
+            "WHERE order_number = 'customer-returning'"
+        ), f"{customer['id']}|New checkout name|79990007231")
+
+    def test_historical_replay_and_invalid_phone_leave_orders_unlinked(self):
+        role = "SET ROLE service_role; "
+        replay = json.loads(self.query(role + f"SELECT {self.snapshot_rpc(HISTORICAL_CUSTOMER_KEY)}"))
+        self.assertEqual(self.historical_customer_order["outcome"], "created")
+        self.assertEqual(replay, {"outcome": "completed", "response": self.historical_customer_order["response"]})
+        self.assertEqual(self.query(
+            "SELECT count(*) FROM public.customers WHERE phone = '+79990007222'"
+        ), "0")
+        prepared, snapshots = self.snapshot_fixture("customer-invalid")
+        prepared["order"].update(phone="8 (999) 000-72-22", customer_id="invalid UUID")
+        rpc = self.snapshot_rpc("72300000-0000-4000-8000-000000000003", prepared, snapshots)
+        self.assertEqual(self.query(role + f"SELECT {rpc}->>'outcome'"), "created")
+        self.assertEqual(self.query(
+            "SELECT count(*) FROM public.website_orders WHERE customer_id IS NULL "
+            "AND order_number IN ('historical-customer-replay', 'customer-invalid')"
+        ), "2")
+        self.assertEqual(self.query(
+            "SELECT count(*) FROM public.customers WHERE phone = '+79990007222'"
+        ), "0")
+
+    def test_concurrent_distinct_orders_share_customer(self):
+        role = "SET ROLE service_role; "
+        calls = []
+        for suffix, phone in ((4, "+7 (999) 000-72-34"), (5, "79990007234")):
+            key = f"72300000-0000-4000-8000-{suffix:012d}"
+            prepared, snapshots = self.snapshot_fixture(f"customer-concurrent-{suffix}")
+            prepared["order"]["phone"] = phone
+            calls.append(f"SELECT {self.snapshot_rpc(key, prepared, snapshots)}->>'outcome';")
+        with subprocess.Popen(self.psql, env={}, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as first:
+            try:
+                first.stdin.write("BEGIN; " + role + calls[0] + "\n")
+                first.stdin.flush()
+                self.assertEqual(first.stdout.readline().strip(), "created")
+                second_sql = "SET application_name = 'customer-concurrent-second'; " + role + calls[1]
+                with subprocess.Popen([*self.psql, "-c", second_sql], env={}, text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as second:
+                    deadline = time.monotonic() + 1.5
+                    while time.monotonic() < deadline:
+                        if self.query(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                            "WHERE application_name = 'customer-concurrent-second' "
+                            "AND cardinality(pg_blocking_pids(pid)) > 0)"
+                        ) == "t":
+                            break
+                        time.sleep(0.01)
+                    else:
+                        self.fail("Second order did not wait for the first customer's transaction")
+                    first.communicate("COMMIT;\n", timeout=10)
+                    self.assertEqual(first.returncode, 0)
+                    output, error = second.communicate(timeout=10)
+                    self.assertEqual(second.returncode, 0, error)
+                    self.assertEqual(output.strip(), "created")
+            finally:
+                if first.poll() is None:
+                    first.kill()
+        self.assertEqual(self.query(
+            "SELECT count(*), count(DISTINCT customer_id) FROM public.website_orders "
+            "WHERE order_number IN ('customer-concurrent-4', 'customer-concurrent-5')"
+        ), "2|1")
+        self.assertEqual(self.query(
+            "SELECT count(*) FROM public.customers WHERE phone = '+79990007234'"
+        ), "1")
+
     def test_delivery_snapshot_atomic_insert_and_versioned_replay(self):
         key = "10000000-0000-4000-8000-000000000001"
         prepared, snapshots = self.snapshot_fixture("snapshot-replay")
@@ -638,6 +753,7 @@ class PaymentReservationTest(unittest.TestCase):
     def test_invalid_snapshots_roll_back_order_and_keep_reservation(self):
         key = "10000000-0000-4000-8000-000000000002"
         prepared, snapshots = self.snapshot_fixture("snapshot-rollback")
+        prepared["order"]["phone"] = "+79990007223"
         role = "SET ROLE service_role; "
         self.query(role + f"SELECT {self.snapshot_rpc(key)}")
         mutations = [
@@ -661,9 +777,16 @@ class PaymentReservationTest(unittest.TestCase):
                     "SELECT count(*) FROM public.website_orders WHERE order_number = 'snapshot-rollback'"
                 ), "0")
                 self.assertEqual(self.query(
+                    "SELECT count(*) FROM public.customers WHERE phone = '+79990007223'"
+                ), "0")
+                self.assertEqual(self.query(
                     f"SELECT state, order_id IS NULL FROM public.website_order_requests WHERE idempotency_key = '{key}'"
                 ), "reserved|t")
         self.assertEqual(self.query(role + f"SELECT {self.snapshot_rpc(key, prepared, snapshots)}->>'outcome'"), "created")
+        self.assertEqual(self.query(
+            "SELECT count(*) FROM public.customers c JOIN public.website_orders o ON o.customer_id = c.id "
+            "WHERE c.phone = '+79990007223' AND o.order_number = 'snapshot-rollback'"
+        ), "1")
 
     def test_delivery_snapshot_concurrent_finalizers(self):
         key = "10000000-0000-4000-8000-000000000003"

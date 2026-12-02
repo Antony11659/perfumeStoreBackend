@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
+import swagger from "@fastify/swagger";
 
 // Replace imports before loading production modules: never load dotenv, real
 // Supabase or payment clients. Unexpected network access fails immediately.
@@ -139,6 +140,7 @@ const checkoutRoutesUrl = (feature, token) => moduleUrl(routesCode
 const routes = (await import(checkoutRoutesUrl(featureUrl, tokenUrl))).default;
 const logs = [];
 const app = Fastify({ logger: { stream: { write(line) { logs.push(line); } } } });
+await app.register(swagger, { openapi: { info: { title: "Website order fixture", version: "1" } } });
 await app.register(cors, { origin: true, methods: ["GET", "POST", "OPTIONS"] });
 await app.register(routes);
 await app.register(routes, { prefix: "/website" });
@@ -183,6 +185,29 @@ await test("initial order uses trusted data and RPC only, with existing 201 resp
   assert.deepEqual(state.ozon.map((x) => x.name), ["client", "point", "availability", "checkout"]);
   assert.equal(state.ozon[3].args.declaredValue, 400);
   assert.equal(state.payments, 0);
+});
+
+await test("repeat checkout phone exposes only the new order in both aliases and OpenAPI", async () => {
+  reset();
+  for (const [url, id] of [["/orders", 1], ["/website/orders", 2]]) {
+    const body = payload();
+    body.customer.customer_id = randomUUID();
+    const result = await request(body, randomUUID(), url);
+    assert.equal(result.statusCode, 201);
+    const orderNumber = state.orders[id - 1].order.order_number;
+    assert.deepEqual(Object.keys(result.json()).sort(), ["order", "paymentAccessToken", "success"]);
+    assert.deepEqual(checkoutSnapshot(result), {
+      success: true,
+      order: { id, orderNumber, pricingMode: "website", subtotal: 400, deliveryPrice: 0, total: 400, status: "new" },
+    });
+    assert.equal(Object.hasOwn(state.orders[id - 1].order, "customer_id"), false);
+    const operation = app.swagger().paths[url].post;
+    const response = operation.responses["201"].content["application/json"].schema;
+    assert.deepEqual(Object.keys(response.properties).sort(), ["order", "paymentAccessToken", "success"]);
+    assert.deepEqual(Object.keys(response.properties.order.properties).sort(), [
+      "deliveryPrice", "id", "orderNumber", "pricingMode", "status", "subtotal", "total",
+    ]);
+  }
 });
 
 await test("both checkout aliases reject archived variants before calling providers", async () => {
