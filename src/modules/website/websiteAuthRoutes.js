@@ -30,7 +30,7 @@ export default async function websiteAuthRoutes(fastify, { db, config, now = Dat
 
   fastify.addHook("onRequest", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
-    if (request.method === "POST" && !allowedOrigins.has(request.headers.origin)) {
+    if ((request.method === "POST" || request.method === "PATCH") && !allowedOrigins.has(request.headers.origin)) {
       return error(reply, 403, "AUTH_ORIGIN_REJECTED", "Storefront origin required.");
     }
     if (!auth) return error(reply, 503, "AUTH_UNAVAILABLE", "Authentication is temporarily unavailable.");
@@ -68,14 +68,14 @@ export default async function websiteAuthRoutes(fastify, { db, config, now = Dat
   };
 
   const pinRoute = { bodyLimit: 1024, onRequest: requireJson, preValidation: requireStrings };
-  fastify.post("/register", { ...pinRoute, schema: websiteAuthSchemas.register }, async (request, reply) => {
+  fastify.post("/auth/register", { ...pinRoute, schema: websiteAuthSchemas.register }, async (request, reply) => {
     const input = await consume(request, reply);
     if (!input) return;
     await auth.register(input);
     return reply.code(204).send();
   });
 
-  fastify.post("/login", { ...pinRoute, schema: websiteAuthSchemas.login }, async (request, reply) => {
+  fastify.post("/auth/login", { ...pinRoute, schema: websiteAuthSchemas.login }, async (request, reply) => {
     const input = await consume(request, reply);
     if (!input) return;
     const sessionToken = await auth.login(input, bearerToken(request));
@@ -83,12 +83,27 @@ export default async function websiteAuthRoutes(fastify, { db, config, now = Dat
     return { authenticated: true, sessionToken };
   });
 
-  fastify.get("/session", { exposeHeadRoute: false, schema: websiteAuthSchemas.session }, async (request, reply) => {
-    return { authenticated: await auth.session(bearerToken(request)) };
+  fastify.get("/auth/session", { exposeHeadRoute: false, schema: websiteAuthSchemas.session }, async (request, reply) => {
+    const customer = await auth.session(bearerToken(request));
+    return customer ? { authenticated: true, customer } : { authenticated: false };
   });
 
-  fastify.post("/logout", { bodyLimit: 1024, schema: websiteAuthSchemas.logout }, async (request, reply) => {
+  fastify.post("/auth/logout", { bodyLimit: 1024, schema: websiteAuthSchemas.logout }, async (request, reply) => {
     await auth.revoke(bearerToken(request));
     return reply.code(204).send();
+  });
+
+  fastify.patch("/customer/profile", {
+    bodyLimit: 1024, onRequest: requireJson, schema: websiteAuthSchemas.profile,
+    preValidation: async (request, reply) => {
+      const body = request.body;
+      if (!body || Object.keys(body).length !== 1 || !Object.hasOwn(body, "name") ||
+          (body.name !== null && typeof body.name !== "string")) return invalidInput(reply);
+    },
+  }, async (request, reply) => {
+    const customer = await auth.updateProfile(bearerToken(request), request.body.name);
+    if (!customer) return reply.header("WWW-Authenticate", "Bearer")
+      .code(401).send({ code: "AUTH_REQUIRED", message: "Valid customer session required." });
+    return { customer };
   });
 }

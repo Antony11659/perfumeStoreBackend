@@ -9,7 +9,7 @@ const status = (authenticated) => ({
   type: "object",
   additionalProperties: false,
   required: ["authenticated"],
-  properties: { authenticated: authenticated === undefined ? { type: "boolean" } : { type: "boolean", enum: [authenticated] } },
+  properties: { authenticated: { type: "boolean", enum: [authenticated] } },
 });
 const error = (description, code) => ({
   description,
@@ -42,12 +42,19 @@ const inputErrors = {
   },
   503: unavailable,
 };
+const displayName = { type: ["string", "null"], maxLength: 120 };
+const customer = {
+  type: "object",
+  additionalProperties: false,
+  required: ["name", "phone"],
+  properties: { name: displayName, phone: { type: "string" } },
+};
 const optionalBearer = [{ websiteCustomerBearer: [] }, {}];
 
 export const websiteAuthSchemas = {
   register: {
     tags: tag, summary: "Register a customer PIN",
-    description: "Requires the storefront Origin and JSON. An existing credential is preserved. Registration does not verify the phone or start a session.",
+    description: "Requires the storefront Origin and JSON. The optional name sets the display name for a new account. Existing credentials and display names are preserved. Registration does not verify the phone or start a session.",
     body: { ...body, properties: { ...body.properties, name: { type: "string", maxLength: 120 } } },
     response: { 204: { type: "null", description: "Enrollment accepted, including an existing credential." }, ...inputErrors },
   },
@@ -72,7 +79,14 @@ export const websiteAuthSchemas = {
     tags: tag, summary: "Check or renew the browser session", security: optionalBearer,
     description: "Renews an eligible bearer session without changing its token. Missing, invalid, expired or revoked tokens return authenticated: false.",
     response: {
-      200: status(),
+      200: {
+        description: "Authentication status and safe account profile when authenticated.",
+        oneOf: [status(false), {
+          ...status(true),
+          required: ["authenticated", "customer"],
+          properties: { ...status(true).properties, customer },
+        }],
+      },
       503: unavailable,
     },
   },
@@ -83,6 +97,24 @@ export const websiteAuthSchemas = {
       204: { type: "null", description: "Logged out, including an absent or previously revoked session." },
       400: validation,
       403: inputErrors[403],
+      413: largeBody,
+      415: inputErrors[415],
+      503: unavailable,
+    },
+  },
+  profile: {
+    tags: tag, summary: "Update the authenticated customer display name",
+    description: "Requires a storefront Origin and a valid bearer session. Send null or a blank string to clear the display name.",
+    security: [{ websiteCustomerBearer: [] }],
+    body: { type: "object", additionalProperties: false, required: ["name"], properties: { name: displayName } },
+    response: {
+      200: { type: "object", additionalProperties: false, required: ["customer"], properties: { customer } },
+      400: validation,
+      401: {
+        ...error("Missing or invalid customer session.", "AUTH_REQUIRED"),
+        headers: { "WWW-Authenticate": { type: "string" } },
+      },
+      403: originError,
       413: largeBody,
       415: inputErrors[415],
       503: unavailable,

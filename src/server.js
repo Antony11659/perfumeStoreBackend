@@ -167,7 +167,7 @@ fastify.register(websiteOrdersRoutes, {
 });
 
 await fastify.register(websiteAuthRoutes, {
-  prefix: "/website/auth",
+  prefix: "/website",
   db: supabase,
   config: readWebsiteAuthConfig(process.env),
 });

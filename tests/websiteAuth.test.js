@@ -48,7 +48,7 @@ function databaseFixture() {
           customers.set(args.p_phone, { id: randomUUID(), phone: args.p_phone, name: args.p_name });
         }
         const { id } = customers.get(args.p_phone);
-        if (!credentials.has(id)) credentials.set(id, { customer_id: id, pin_hash: args.p_pin_hash });
+        if (!credentials.has(id)) credentials.set(id, { customer_id: id, pin_hash: args.p_pin_hash, display_name: args.p_name });
         return { data: null };
       } };
     },
@@ -95,14 +95,15 @@ async function fixture(t, environment = env, db = databaseFixture()) {
   const logs = [];
   const app = Fastify({ logger: { stream: { write: (line) => logs.push(line) } } });
   t.after(() => app.close());
-  await app.register(cors, { origin: true });
+  await app.register(cors, { origin: true, methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"] });
   await app.register(swagger, { openapi: { info: { title: "Test", version: "1" },
     components: { securitySchemes: { websiteCustomerBearer } } } });
-  await app.register(websiteAuthRoutes, { prefix, db, config: readWebsiteAuthConfig(environment), now: () => now });
+  await app.register(websiteAuthRoutes, { prefix: "/website", db, config: readWebsiteAuthConfig(environment), now: () => now });
   app.get("/unrelated", async () => ({ ok: true }));
   await app.ready();
   const send = (path, { payload, token, headers = {}, ip = "192.0.2.1" } = {}) => app.inject({
-    method: path === "session" ? "GET" : "POST", url: `${prefix}/${path}`, payload, remoteAddress: ip,
+    method: path === "profile" ? "PATCH" : path === "session" ? "GET" : "POST",
+    url: path === "profile" ? "/website/customer/profile" : `${prefix}/${path}`, payload, remoteAddress: ip,
     headers: {
       origin, ...(token && { authorization: `Bearer ${token}` }), ...headers,
     },
@@ -143,14 +144,56 @@ test("registration, formatted phone and a leading-zero PIN preserve guest data a
   assert.deepEqual(loggedIn.json(), { authenticated: true, sessionToken: token });
   assert.equal(loggedIn.headers["cache-control"], "no-store");
   assert.equal(db.sessions.get(digest(token)).customer_id, original.id);
-  assert.deepEqual((await send("session", { token })).json(), { authenticated: true });
+  assert.deepEqual((await send("session", { token })).json(), { authenticated: true, customer: { name: "Entered name", phone } });
   for (const authorization of ["Basic " + token, "Bearer invalid", "Bearer " + "A".repeat(43)]) {
     assert.deepEqual((await send("session", { headers: { authorization } })).json(), { authenticated: false });
   }
   assert.ok(!logs.join("").includes(token));
-  assert.ok(db.calls.filter(({ name }) => name === "customers").every((call) => call.columns.join() === "id"));
+  assert.ok(db.calls.filter(({ name }) => name === "customers").every((call) => ["id", "phone"].includes(call.columns.join())));
   assert.ok(!JSON.stringify(db.calls).includes(token));
   assert.ok(!logs.join("").includes(pin));
+});
+
+test("profile changes use the bearer owner and never return an existing guest name", async (t) => {
+  const { db, app, send } = await fixture(t);
+  const payload = { phone, pin };
+  const otherPhone = "+79991110088";
+  await send("register", { payload });
+  await send("register", { payload: { phone: otherPhone, pin, name: "Other account" } });
+  const token = sessionToken(await send("login", { payload }));
+  const other = sessionToken(await send("login", { payload: { phone: otherPhone, pin } }));
+  assert.deepEqual((await send("session", { token })).json(), {
+    authenticated: true, customer: { name: null, phone },
+  });
+  assert.equal((await send("profile", { payload: { name: "No token" } })).statusCode, 401);
+  assert.equal((await send("profile", { token, headers: { origin: "https://other.invalid" },
+    payload: { name: "Wrong origin" } })).statusCode, 403);
+  for (const payload of [{}, { name: 123 }, { name: "x".repeat(121) },
+    { name: "Wrong customer", customerId: db.customers.get(otherPhone).id },
+    { name: "Wrong phone", phone: otherPhone }]) {
+    assert.equal((await send("profile", { token, payload })).statusCode, 400);
+  }
+  const headers = { origin: "https://www.ladeparfume.ru" };
+  const preflight = await app.inject({ method: "OPTIONS", url: "/website/customer/profile", headers: {
+    ...headers, "access-control-request-method": "PATCH", "access-control-request-headers": "authorization,content-type",
+  } });
+  assert.equal(preflight.statusCode, 204);
+  assert.match(preflight.headers["access-control-allow-methods"], /PATCH/);
+  const updated = await send("profile", { token, headers, payload: { name: "  My name  " } });
+  assert.deepEqual(updated.json(), { customer: { name: "My name", phone } });
+  assert.equal(updated.headers["cache-control"], "no-store");
+  assert.deepEqual((await send("session", { token })).json(), {
+    authenticated: true, customer: { name: "My name", phone },
+  });
+  assert.deepEqual((await send("session", { token: other })).json(), {
+    authenticated: true, customer: { name: "Other account", phone: otherPhone },
+  });
+  assert.equal(db.customers.get(phone).name, "Private guest name");
+  assert.deepEqual((await send("profile", { token, payload: { name: null } })).json(), {
+    customer: { name: null, phone },
+  });
+  await send("logout", { token });
+  assert.equal((await send("profile", { token, payload: { name: "Revoked" } })).statusCode, 401);
 });
 
 test("wrong PIN and unknown phone use identical responses and equivalent lookup paths", async (t) => {
@@ -286,11 +329,11 @@ test("sliding expiry, browser replacement, independent sessions, expiration and 
   assert.deepEqual((await send("session")).json(), { authenticated: false });
   advance(8);
   const renewal = await send("session", { token: replacement });
-  assert.deepEqual(renewal.json(), { authenticated: true });
+  assert.deepEqual(renewal.json(), { authenticated: true, customer: { name: null, phone } });
   assert.equal(db.sessions.get(digest(replacement)).expires_at, new Date(Date.parse("2026-12-02T00:00:00Z") + 98 * day).toISOString());
   advance(83);
   assert.deepEqual((await send("session", { token: otherBrowser })).json(), { authenticated: false });
-  assert.deepEqual((await send("session", { token: replacement })).json(), { authenticated: true });
+  assert.deepEqual((await send("session", { token: replacement })).json(), { authenticated: true, customer: { name: null, phone } });
   const logout = await send("logout", { token: replacement });
   assert.equal(logout.statusCode, 204);
   assert.ok(db.sessions.get(digest(replacement)).revoked_at);
@@ -352,12 +395,18 @@ test("OpenAPI documents bearer security and limits the session response to authe
     assert.deepEqual(Object.keys(spec.responses), expected);
     if (path !== "register") assert.deepEqual(spec.security, [{ websiteCustomerBearer: [] }, {}]);
     const success = spec.responses["200"] ?? spec.responses["204"];
-    if (spec.responses["200"]) assert.deepEqual(Object.keys(success.content["application/json"].schema.properties),
-      path === "login" ? ["authenticated", "sessionToken"] : ["authenticated"]);
+    if (path === "login") assert.deepEqual(Object.keys(success.content["application/json"].schema.properties),
+      ["authenticated", "sessionToken"]);
     if (spec.requestBody) {
       assert.equal(spec.requestBody.content["application/json"].schema.properties.pin.type, "string");
       assert.equal(spec.responses["429"].headers["Retry-After"].schema.type, "integer");
     }
   }
+  const sessionSchema = docs.paths[`${prefix}/session`].get.responses["200"].content["application/json"].schema;
+  assert.deepEqual(sessionSchema.oneOf.map((item) => item.required), [["authenticated"], ["authenticated", "customer"]]);
+  const profile = docs.paths["/website/customer/profile"].patch;
+  assert.deepEqual(profile.security, [{ websiteCustomerBearer: [] }]);
+  assert.deepEqual(Object.keys(profile.requestBody.content["application/json"].schema.properties), ["name"]);
+  assert.deepEqual(Object.keys(profile.responses), ["200", "400", "401", "403", "413", "415", "503"]);
   assert.doesNotMatch(JSON.stringify(docs.paths), /pin_hash|token_hash|phone_verified_at/);
 });

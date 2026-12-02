@@ -109,6 +109,32 @@ export function createWebsiteAuthService({ db, config, now = Date.now }) {
       .eq("token_hash", digest).is("revoked_at", null));
   }
 
+  async function sessionCustomerId(token, renew) {
+    const digest = sessionDigest(token);
+    if (!digest) return null;
+    const currentTime = now();
+    const lookup = () => database(activeSession(db.from("customer_sessions").select("customer_id,expires_at"), digest)
+      .maybeSingle());
+    const session = await lookup();
+    if (!session) return null;
+    const threshold = new Date(currentTime + sessionMs - 7 * dayMs).toISOString();
+    if (!renew || Date.parse(session.expires_at) > Date.parse(threshold)) return session.customer_id;
+
+    const expiresAt = new Date(currentTime + sessionMs).toISOString();
+    const renewed = await database(activeSession(db.from("customer_sessions").update({ expires_at: expiresAt }),
+      digest).lte("expires_at", threshold).select("customer_id,expires_at").maybeSingle());
+    if (renewed) return renewed.customer_id;
+    // Another request may have renewed or revoked it while this one waited.
+    return (await lookup())?.customer_id ?? null;
+  }
+
+  async function customerProfile(id, credential) {
+    if (!credential) throw new Error("Missing customer credential");
+    const customer = await database(db.from("customers").select("phone").eq("id", id).maybeSingle());
+    if (!customer) throw new Error("Missing customer account");
+    return { name: credential.display_name ?? null, phone: customer.phone };
+  }
+
   return {
     async consumeLimits(phone, ip) {
       const limits = await Promise.all(Object.entries(ip ? { phone, ip } : { phone }).map(async ([scope, value]) => {
@@ -149,22 +175,20 @@ export function createWebsiteAuthService({ db, config, now = Date.now }) {
     },
 
     async session(token) {
-      const digest = sessionDigest(token);
-      if (!digest) return false;
-      const currentTime = now();
-      const lookup = () => database(activeSession(db.from("customer_sessions").select("expires_at"), digest)
-        .maybeSingle());
-      const session = await lookup();
-      if (!session) return false;
-      const threshold = new Date(currentTime + sessionMs - 7 * dayMs).toISOString();
-      if (Date.parse(session.expires_at) > Date.parse(threshold)) return true;
+      const id = await sessionCustomerId(token, true);
+      if (!id) return null;
+      const credential = await database(db.from("customer_credentials").select("display_name")
+        .eq("customer_id", id).maybeSingle());
+      return customerProfile(id, credential);
+    },
 
-      const expiresAt = new Date(currentTime + sessionMs).toISOString();
-      const renewed = await database(activeSession(db.from("customer_sessions").update({ expires_at: expiresAt }),
-        digest).lte("expires_at", threshold).select("expires_at").maybeSingle());
-      if (renewed) return true;
-      // Another request may have renewed or revoked it while this one waited.
-      return Boolean(await lookup());
+    async updateProfile(token, name) {
+      const id = await sessionCustomerId(token, false);
+      if (!id) return null;
+      const credential = await database(db.from("customer_credentials")
+        .update({ display_name: name?.trim() || null }).eq("customer_id", id)
+        .select("display_name").maybeSingle());
+      return customerProfile(id, credential);
     },
 
     revoke,

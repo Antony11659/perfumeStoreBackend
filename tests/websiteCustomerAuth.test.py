@@ -35,6 +35,9 @@ class WebsiteCustomerAuthTest(unittest.TestCase):
               GRANT EXECUTE ON FUNCTIONS TO anon, authenticated;
         """)
         fixture.run_tool(*cls.psql, "-f", MIGRATION)
+        cls.query(SERVICE + f"SELECT {ENROLL}('+79991110100', '{HASH}', 'Historical contact')")
+        fixture.run_tool(*cls.psql, "-f", payment.MIGRATIONS / "20261202030000_website_customer_profile.sql")
+
 
     def enroll_sql(self, phone, pin_hash=HASH, name="NULL"):
         return f"SELECT {ENROLL}('{phone}', '{pin_hash}', {name})"
@@ -133,6 +136,30 @@ class WebsiteCustomerAuthTest(unittest.TestCase):
             "customer_auth_rate_limits_expires_at_idx", "customer_sessions_customer_id_idx",
             "customer_sessions_expires_at_idx",
         ])
+
+    def test_profile_display_name_is_independent_and_private(self):
+        phone = "+79991110100"
+        customer_id, original_hash = self.credential(phone).split("|")
+        lookup = f"SELECT display_name IS NULL FROM public.customer_credentials WHERE customer_id = '{customer_id}'"
+        self.assertEqual(self.query(SERVICE + lookup), "t")
+        self.query(SERVICE + self.enroll_sql(phone, "replacement-hash", "'Replacement display name'"))
+        self.assertEqual(self.query(SERVICE + lookup), "t")
+        update = f"UPDATE public.customer_credentials SET display_name = 'Account name' WHERE customer_id = '{customer_id}'"
+        for role in ("anon", "authenticated"):
+            with self.assertRaisesRegex(RuntimeError, "permission denied"):
+                self.query(f"SET ROLE {role}; {update}")
+        self.query(SERVICE + update)
+        self.assertEqual(self.query(f"""
+            SELECT c.name, a.display_name FROM public.customers c
+            JOIN public.customer_credentials a ON a.customer_id = c.id
+            WHERE c.phone = '{phone}'
+        """), "Historical contact|Account name")
+        self.assertEqual(self.credential(phone), f"{customer_id}|{original_hash}")
+        self.query(SERVICE + self.enroll_sql("+79991110101", name="' New display name '"))
+        self.assertEqual(self.query("""
+            SELECT a.display_name FROM public.customer_credentials a
+            JOIN public.customers c ON c.id = a.customer_id WHERE c.phone = '+79991110101'
+        """), "New display name")
 
     def test_enrollment_canonical_validation_and_rollback(self):
         for phone in ("79991110001", "+89991110001", "+7 9991110001", "+7９991110001", "+79991110001\n"):
