@@ -13,7 +13,7 @@ export const standardErrors = {
   401: errorSchema("A valid bearer token is required"),
   403: errorSchema("ERP staff access is required"),
   404: errorSchema("Shop or mapping not found for the requested perfume"),
-  409: errorSchema("Duplicate SKU, stale edit, or fulfillment dependency"),
+  409: errorSchema("Duplicate SKU, stale edit, or mapping dependency"),
   503: errorSchema("Authentication or catalog service unavailable"),
 };
 const flag = { type: "boolean" };
@@ -28,7 +28,7 @@ export function skuFailure(error) {
     case "40001":
     case "40P01": return [409, "ERP_SKU_STALE", "The mapping changed or was busy. Reload it before retrying."];
     case "P0001": return [409, "ERP_SKU_DEPENDENCY", "This shop does not support the requested SKU status change."];
-    case "PT409": return [409, "ERP_SKU_FULFILLMENT", "This Raspiv volume already has an eligible mapping."];
+    case "PT409": return [409, "ERP_SKU_FULFILLMENT", "This volume already has an eligible mapping for this shop."];
     case "PT404": return [404, "ERP_SKU_NOT_FOUND", "Shop or mapping not found for this perfume."];
     case "22023":
     case "23503": return [400, "ERP_SKU_INVALID_VARIANT", "Select a registered perfume and volume."];
@@ -61,8 +61,8 @@ export default async function erpSkuRoutes(fastify, { db, onWrite }) {
       schema: {
         tags: ["ERP"], security: [{ erpBearer: [] }],
         summary: add ? "Register an internal marketplace SKU" : edit ? "Correct or transfer an internal SKU mapping" : "Unmatch a SKU and retain its marketplace identity",
-        description: add ? "Global SKU uniqueness is enforced. A second eligible Raspiv mapping for the same variant is blocked."
-          : edit ? "Requires the exact updated_at version and a registered target volume. Global SKU uniqueness and shop fulfillment rules apply."
+        description: add ? "Global SKU uniqueness is enforced."
+          : edit ? "Requires the exact updated_at version and a registered target volume. Global SKU uniqueness and shop status rules apply."
           : "Removes the internal association and retains the SKU and shop for rematching. Supply updated_at to reject a stale unmatch.",
         params: object(add ? { id: bigint } : { id: bigint, skuId: uuid }),
         ...(method === "DELETE" && { querystring: object({ updated_at: stamp }, []) }),
