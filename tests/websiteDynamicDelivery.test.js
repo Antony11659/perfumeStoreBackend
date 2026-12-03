@@ -106,6 +106,7 @@ for (const [items, dimensions] of [
   [[item(1), item(5, 9)], { length_mm: 400, width_mm: 100, height_mm: 120, weight_g: 510 }],
 ]) {
   test(`stages an atomic snapshot for the ${dimensions.length_mm} mm box and replays without reading the catalog`, async (t) => {
+    const ownerId = dimensions.length_mm === 200 ? "ad753261-828c-4111-b07d-a86dce1fc802" : null;
     const rpcCalls = [];
     const original = { success: true, order: { id: 1, total: 0.6, orderNumber: "LDP-FIXTURE" } };
     const { reads, calls } = fixture(t, {
@@ -121,9 +122,11 @@ for (const [items, dimensions] of [
       checkout_parcel_snapshot: { version: 999 },
       quote_snapshot: { declaredValue: "999.00" },
     };
-    assert.deepEqual(await createWebsiteOrderWithDeliverySnapshots(payload, requestKey), original);
+    assert.deepEqual(await createWebsiteOrderWithDeliverySnapshots(payload, requestKey, { ownerId }), original);
     const [reservation, finalization] = rpcCalls;
-    assert.equal(reservation.name, "persist_website_order_v2");
+    assert.equal(reservation.name, ownerId ? "persist_website_order_v3" : "persist_website_order_v2");
+    assert.equal(reservation.p_owner_id ?? null, ownerId);
+    assert.equal(finalization.p_owner_id ?? null, ownerId);
     assert.equal(finalization.name, reservation.name);
     assert.equal(reservation.p_hash, finalization.p_hash);
     assert.equal(reservation.p_prepared, null);
@@ -144,7 +147,7 @@ for (const [items, dimensions] of [
     assert.ok(Number.isFinite(Date.parse(quote.quotedAt)));
     const catalogReads = reads.length;
     const providerCalls = calls.length;
-    assert.deepEqual(await createWebsiteOrderWithDeliverySnapshots({ ...payload, items: [...items].reverse() }, requestKey), original);
+    assert.deepEqual(await createWebsiteOrderWithDeliverySnapshots({ ...payload, items: [...items].reverse() }, requestKey, { ownerId }), original);
     assert.deepEqual(rpcCalls[2], reservation);
     assert.equal(reads.length, catalogReads);
     assert.equal(calls.length, providerCalls);

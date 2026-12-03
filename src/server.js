@@ -19,9 +19,9 @@ import shopsRoutes from "./modules/perfumes/shopsRoutes.js";
 import pricingRoutes from "./modules/pricing/pricingRoutes.js";
 import promoRoutes from "./modules/promo/promoRoutes.js";
 import websiteOrdersRoutes from "./modules/website/websiteOrdersRoutes.js";
-import websiteAuthRoutes from "./modules/website/websiteAuthRoutes.js";
+import websiteAuthRoutes, { bearerToken } from "./modules/website/websiteAuthRoutes.js";
 import { websiteCustomerBearer } from "./modules/website/websiteAuthSchemas.js";
-import { readWebsiteAuthConfig } from "./modules/website/websiteAuthService.js";
+import { createWebsiteAuthService, readWebsiteAuthConfig } from "./modules/website/websiteAuthService.js";
 import websiteDeliveryRoutes from "./modules/website/websiteDeliveryRoutes.js";
 import websiteDeliveryCreationRoutes from "./modules/website/websiteDeliveryCreationRoutes.js";
 import websiteDeliveryWorker from "./modules/website/websiteDeliveryWorker.js";
@@ -147,9 +147,12 @@ fastify.register(websiteDeliveryWorker);
 //   prefix: "/delivery/ozon",
 // });
 
-fastify.register(
-  websiteOrdersRoutes
-);
+const websiteAuthConfig = readWebsiteAuthConfig(process.env);
+const checkoutAuth = websiteAuthConfig && createWebsiteAuthService({ db: supabase, config: websiteAuthConfig });
+const orderOptions = { resolveCheckoutOwner: checkoutAuth
+  ? (request) => checkoutAuth.checkoutCustomerId(bearerToken(request))
+  : undefined };
+fastify.register(websiteOrdersRoutes, orderOptions);
 fastify.register(
   websitePaymentRoutes
 );
@@ -163,13 +166,14 @@ fastify.register(promoRoutes, {
 });
 
 fastify.register(websiteOrdersRoutes, {
+  ...orderOptions,
   prefix: "/website",
 });
 
 await fastify.register(websiteAuthRoutes, {
   prefix: "/website",
   db: supabase,
-  config: readWebsiteAuthConfig(process.env),
+  config: websiteAuthConfig,
 });
 
 fastify.get("/health", async () => {

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import Fastify from "fastify";
 import cors from "@fastify/cors";
+import { websiteCustomerBearer } from "../src/modules/website/websiteAuthSchemas.js";
 import swagger from "@fastify/swagger";
 
 // Replace imports before loading production modules: never load dotenv, real
@@ -57,7 +58,7 @@ globalThis.websiteOrdersTestSupabase = {
     };
   },
   rpc(name, args) {
-    assert.equal(name, "persist_website_order_v1");
+    assert.equal(name, args.p_owner_id ? "persist_website_order_v3" : "persist_website_order_v1");
     state.rpcCalls.push(clone(args));
     return { async abortSignal(signal) {
       assert.ok(signal instanceof AbortSignal);
@@ -73,10 +74,10 @@ async function mockPersist(args) {
   assert.match(p_hash, /^[0-9a-f]{64}$/);
   let record = state.requests.get(p_key);
   if (!record) {
-    record = { hash: p_hash };
+    record = { hash: p_hash, owner: args.p_owner_id };
     state.requests.set(p_key, record);
   }
-  if (record.hash !== p_hash) return { data: { outcome: "conflict" } };
+  if (record.hash !== p_hash || record.owner !== args.p_owner_id) return { data: { outcome: "conflict" } };
   if (record.response) return { data: { outcome: "completed", response: clone(record.response) } };
   if (!p_prepared) return { data: { outcome: "ready" } };
   if (record.locked) return { data: { outcome: "in_progress" } };
@@ -140,10 +141,13 @@ const checkoutRoutesUrl = (feature, token) => moduleUrl(routesCode
 const routes = (await import(checkoutRoutesUrl(featureUrl, tokenUrl))).default;
 const logs = [];
 const app = Fastify({ logger: { stream: { write(line) { logs.push(line); } } } });
-await app.register(swagger, { openapi: { info: { title: "Website order fixture", version: "1" } } });
+await app.register(swagger, { openapi: { components: { securitySchemes: { websiteCustomerBearer } }, info: { title: "Website order fixture", version: "1" } } });
 await app.register(cors, { origin: true, methods: ["GET", "POST", "OPTIONS"] });
-await app.register(routes);
-await app.register(routes, { prefix: "/website" });
+const fixtureOwner = randomUUID();
+const ownerOptions = { resolveCheckoutOwner: (request) =>
+  ["Bearer fixture-original", "Bearer fixture-renewed"].includes(request.headers.authorization) ? fixtureOwner : null };
+await app.register(routes, ownerOptions);
+await app.register(routes, { ...ownerOptions, prefix: "/website" });
 await app.ready();
 
 function payload() {
@@ -202,12 +206,30 @@ await test("repeat checkout phone exposes only the new order in both aliases and
     });
     assert.equal(Object.hasOwn(state.orders[id - 1].order, "customer_id"), false);
     const operation = app.swagger().paths[url].post;
+    assert.deepEqual(operation.security, [{ websiteCustomerBearer: [] }, {}]);
+    assert.ok(operation.responses["401"] && operation.responses["409"]);
     const response = operation.responses["201"].content["application/json"].schema;
     assert.deepEqual(Object.keys(response.properties).sort(), ["order", "paymentAccessToken", "success"]);
     assert.deepEqual(Object.keys(response.properties.order.properties).sort(), [
       "deliveryPrice", "id", "orderNumber", "pricingMode", "status", "subtotal", "total",
     ]);
   }
+});
+
+await test("checkout authenticates before replay and binds both RPC phases to the account", async () => {
+  reset();
+  const key = randomUUID();
+  const submit = (token, url = "/website/orders") => app.inject({ method: "POST", url, payload: payload(),
+    headers: { "Idempotency-Key": key, ...(token && { Authorization: `Bearer ${token}` }) } });
+  assert.equal((await submit("fixture-original")).statusCode, 201);
+  assert.deepEqual(state.rpcCalls.map(call => call.p_owner_id), [fixtureOwner, fixtureOwner]);
+  assert.equal((await submit("fixture-expired")).statusCode, 401);
+  assert.equal(state.rpcCalls.length, 2);
+  const guest = await submit();
+  assert.equal(guest.statusCode, 409);
+  assert.equal(guest.json().paymentAccessToken, undefined);
+  assert.equal((await submit("fixture-renewed", "/orders")).statusCode, 201);
+  assert.equal(state.orders.length, 1);
 });
 
 await test("both checkout aliases reject archived variants before calling providers", async () => {

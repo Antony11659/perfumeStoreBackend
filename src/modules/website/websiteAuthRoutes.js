@@ -21,7 +21,7 @@ function connectionIp(ip) {
   return canonical.startsWith("::ffff:") ? canonical.slice(7) : canonical;
 }
 
-function bearerToken(request) {
+export function bearerToken(request) {
   return /^Bearer +([A-Za-z0-9_-]{43})$/i.exec(request.headers.authorization ?? "")?.[1];
 }
 

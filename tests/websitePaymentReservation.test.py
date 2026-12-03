@@ -120,6 +120,7 @@ class PaymentReservationTest(unittest.TestCase):
             f"SELECT {cls.snapshot_rpc(HISTORICAL_CUSTOMER_KEY, prepared)}"
         ))
         cls.run_tool(*cls.psql, "-f", CUSTOMER_ASSOCIATION)
+        cls.run_tool(*cls.psql, "-f", MIGRATIONS / "20261202040000_website_checkout_purchase_owner.sql")
 
     @staticmethod
     def run_tool(tool, *args):
@@ -239,7 +240,7 @@ class PaymentReservationTest(unittest.TestCase):
         )
         self.assertEqual(self.state(order_id), "reserved")
 
-    def assert_one_concurrent_winner(self, sql, expected):
+    def assert_one_concurrent_winner(self, sql, expected, contender=None, contender_expected=""):
         # Keep A's row lock until PostgreSQL reports B waiting on it. Both
         # psql processes have independent backend sessions.
         with subprocess.Popen(self.psql, env={}, text=True, stdin=subprocess.PIPE,
@@ -250,7 +251,7 @@ class PaymentReservationTest(unittest.TestCase):
                 first.stdin.flush()
                 self.assertEqual(first.stdout.readline().strip(), expected)
                 contender_sql = ("/* payment_transition_contender */ "
-                                 "SET statement_timeout = '8s'; SET ROLE service_role; " + sql)
+                                 "SET statement_timeout = '8s'; SET ROLE service_role; " + (contender or sql))
                 with subprocess.Popen([*self.psql, "-c", contender_sql], env={}, text=True,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as second:
                     try:
@@ -270,7 +271,7 @@ class PaymentReservationTest(unittest.TestCase):
                         self.assertEqual(first.returncode, 0)
                         output, errors = second.communicate(timeout=5)
                         self.assertEqual(second.returncode, 0, errors)
-                        self.assertEqual(output.strip(), "")
+                        self.assertEqual(output.strip(), contender_expected)
                     finally:
                         if second.poll() is None:
                             second.kill()
@@ -616,6 +617,76 @@ class PaymentReservationTest(unittest.TestCase):
             f"{sql_json(prepared)}, {sql_json(snapshots)})"
         )
 
+    def test_checkout_owner_and_guest_replay(self):
+        owner = self.query("INSERT INTO public.customers(name,phone) VALUES ('Purchaser','+79990007991') RETURNING id")
+        other = self.query("INSERT INTO public.customers(name,phone) VALUES ('Other','+79990007992') RETURNING id")
+        role = "SET ROLE service_role; SELECT "
+        for mode in (1, 2):
+            with self.subTest(mode=mode):
+                key = f"72300000-0000-4000-8000-00000000009{mode}"
+                prepared, snapshots = self.snapshot_fixture(f"owner-mode-{mode}")
+                prepared["order"]["phone"] = "+79990007992"
+                guest = self.snapshot_rpc(key, prepared, snapshots if mode == 2 else None)
+                def call(identity, prepare=False):
+                    sql = guest if prepare else self.snapshot_rpc(key)
+                    return sql.replace("_v2(", "_v3(")[:-1] + f", '{identity}')"
+                def outcome(sql):
+                    return self.query(role + sql + "->>'outcome'")
+                self.assertEqual(outcome(call(owner)), "ready")
+                self.assertEqual(outcome(call(other, True)), "conflict")
+                self.assertEqual(outcome(call(owner, True)), "created")
+                self.assertEqual(outcome(guest), "conflict")
+                self.assertEqual(outcome(call(other)), "conflict")
+                self.assertEqual(outcome(call(owner)), "completed")
+                self.assertEqual(self.query(f"SELECT customer_id,owner_customer_id FROM public.website_orders "
+                                            f"WHERE order_number='owner-mode-{mode}'"), f"{other}|{owner}")
+        historical = self.snapshot_rpc(HISTORICAL_CUSTOMER_KEY)
+        self.assertEqual(outcome(historical), "completed")
+        self.assertEqual(outcome(historical.replace("_v2(", "_v3(")[:-1] + f", '{owner}')"), "conflict")
+        self.assertEqual(self.query("SELECT owner_customer_id IS NULL FROM public.website_orders "
+                                    "WHERE order_number='historical-customer-replay'"), "t")
+
+    def test_checkout_owner_schema_and_effective_privileges(self):
+        rpc = "public.persist_website_order_v3(uuid,text,jsonb,jsonb,uuid)"
+        for table in ("website_orders", "website_order_requests"):
+            self.assertEqual(self.query(
+                f"SELECT relrowsecurity FROM pg_class WHERE oid = 'public.{table}'::regclass"
+            ), "t")
+            self.assertEqual(self.query(
+                f"SELECT is_nullable, udt_name FROM information_schema.columns WHERE table_schema='public' "
+                f"AND table_name='{table}' AND column_name='owner_customer_id'"
+            ), "YES|uuid")
+            self.assertEqual(self.query(
+                f"SELECT confrelid = 'public.customers'::regclass AND confdeltype = 'a' "
+                f"FROM pg_constraint WHERE conrelid = 'public.{table}'::regclass "
+                f"AND conname = '{table}_owner_customer_id_fkey'"
+            ), "t")
+            for role in ("anon", "authenticated", "service_role"):
+                allowed = "t" if role == "service_role" else "f"
+                self.assertEqual(self.query(
+                    f"SELECT has_column_privilege('{role}', 'public.{table}', 'owner_customer_id', 'SELECT'), "
+                    f"has_column_privilege('{role}', 'public.{table}', 'owner_customer_id', 'INSERT'), "
+                    f"has_function_privilege('{role}', '{rpc}', 'EXECUTE')"
+                ), "|".join([allowed] * 3))
+        self.assertEqual(self.query(
+            "SELECT indisvalid AND pg_get_indexdef(indexrelid, 1, true) = 'owner_customer_id' "
+            "AND pg_get_expr(indpred, indrelid) = '(owner_customer_id IS NOT NULL)' "
+            "FROM pg_index WHERE indexrelid = 'public.website_orders_owner_customer_id_idx'::regclass"
+        ), "t")
+
+    def test_concurrent_checkout_reservations_cannot_change_owner(self):
+        owner = self.query("INSERT INTO public.customers(phone) VALUES ('+79990007996') RETURNING id")
+        key = "72300000-0000-4000-8000-000000000096"
+        guest = self.snapshot_rpc(key)
+        owned = guest.replace("_v2(", "_v3(")[:-1] + f", '{owner}')"
+        self.assert_one_concurrent_winner(
+            f"SELECT {owned}->>'outcome';", "ready",
+            contender=f"SELECT {guest}->>'outcome';", contender_expected="conflict",
+        )
+        self.assertEqual(self.query(
+            f"SELECT owner_customer_id FROM public.website_order_requests WHERE idempotency_key='{key}'"
+        ), owner)
+
     def test_customer_association_and_contact_preservation(self):
         first_key = "72300000-0000-4000-8000-000000000001"
         returning_key = "72300000-0000-4000-8000-000000000002"
@@ -800,6 +871,9 @@ class PaymentReservationTest(unittest.TestCase):
                 first.stdin.flush()
                 self.assertEqual(first.stdout.readline().strip(), "created")
                 self.assertEqual(self.query(role + finalization), "in_progress")
+                other = self.query("INSERT INTO public.customers (name, phone) VALUES ('Concurrent', '+79990007993') RETURNING id")
+                different_owner = self.snapshot_rpc(key, prepared, snapshots).replace("_v2(", "_v3(")[:-1] + f", '{other}')"
+                self.assertEqual(self.query(role + f"SELECT {different_owner}->>'outcome'"), "conflict")
                 first.communicate("COMMIT;\n", timeout=10)
                 self.assertEqual(first.returncode, 0)
             finally:

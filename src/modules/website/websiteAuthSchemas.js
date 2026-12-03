@@ -46,8 +46,12 @@ const displayName = { type: ["string", "null"], maxLength: 120 };
 const customer = {
   type: "object",
   additionalProperties: false,
-  required: ["name", "phone"],
-  properties: { name: displayName, phone: { type: "string" } },
+  required: ["id", "name", "phone"],
+  properties: {
+    id: { type: "string", format: "uuid", description: "Stable customer account identifier." },
+    name: displayName,
+    phone: { type: "string" },
+  },
 };
 const optionalBearer = [{ websiteCustomerBearer: [] }, {}];
 

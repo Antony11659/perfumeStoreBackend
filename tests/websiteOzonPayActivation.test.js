@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import Fastify from "fastify";
 import swagger from "@fastify/swagger";
+import { websiteCustomerBearer } from "../src/modules/website/websiteAuthSchemas.js";
 
 const root = new URL("../src/modules/", import.meta.url);
 const source = (path) => readFile(new URL(path, root), "utf8");
@@ -90,7 +91,11 @@ async function setup(t, { flag, secret } = {}) {
 
   const app = Fastify();
   t.after(() => app.close());
-  await app.register(swagger, { openapi: { openapi: "3.0.3", info: { title: "Fixture", version: "1" } } });
+  await app.register(swagger, { openapi: {
+    openapi: "3.0.3",
+    info: { title: "Fixture", version: "1" },
+    components: { securitySchemes: { websiteCustomerBearer } },
+  } });
   const { default: orders } = await import(wire(ordersCode));
   const { default: payments } = await import(wire(paymentCode));
   await app.register(orders);

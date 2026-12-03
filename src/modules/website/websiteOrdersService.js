@@ -50,16 +50,18 @@ function archivedPerfumeError() {
     "One or more perfumes are no longer available. Refresh your cart before checking out.");
 }
 
-async function persistWebsiteOrder(key, hash, prepared = null, snapshots) {
+async function persistWebsiteOrder(key, hash, prepared = null, snapshots, ownerId) {
   // undefined uses v1. A v2 reservation explicitly sends null.
   const useSnapshotRpc = snapshots !== undefined;
   let result;
   try {
-    result = await supabase.rpc(useSnapshotRpc ? "persist_website_order_v2" : "persist_website_order_v1", {
+    const rpc = ownerId ? "persist_website_order_v3" : useSnapshotRpc ? "persist_website_order_v2" : "persist_website_order_v1";
+    result = await supabase.rpc(rpc, {
       p_key: key,
       p_hash: hash,
       p_prepared: prepared,
-      ...(useSnapshotRpc && { p_snapshots: snapshots }),
+      ...((useSnapshotRpc || ownerId) && { p_snapshots: snapshots ?? null }),
+      ...(ownerId && { p_owner_id: ownerId }),
     }).abortSignal(AbortSignal.timeout(10000));
     if (result.error) throw result.error;
   } catch (error) {
@@ -341,19 +343,19 @@ export async function resolveWebsiteBasket(items, promoCode) {
 }
 
 
-export async function createWebsiteOrder(payload, idempotencyKey) {
-  return createWebsiteOrderInternal(payload, idempotencyKey);
+export async function createWebsiteOrder(payload, idempotencyKey, ownerId = null) {
+  return createWebsiteOrderInternal(payload, idempotencyKey, undefined, ownerId);
 }
 
 // Internal entry point for the staged snapshot path. HTTP routes use createWebsiteOrder.
-export async function createWebsiteOrderWithSnapshots(payload, idempotencyKey, prepareSnapshotDelivery) {
+export async function createWebsiteOrderWithSnapshots(payload, idempotencyKey, prepareSnapshotDelivery, ownerId) {
   if (typeof prepareSnapshotDelivery !== "function") {
     throw new TypeError("Snapshot delivery preparation is required");
   }
-  return createWebsiteOrderInternal(payload, idempotencyKey, prepareSnapshotDelivery);
+  return createWebsiteOrderInternal(payload, idempotencyKey, prepareSnapshotDelivery, ownerId);
 }
 
-async function createWebsiteOrderInternal(payload, idempotencyKey, prepareSnapshotDelivery) {
+async function createWebsiteOrderInternal(payload, idempotencyKey, prepareSnapshotDelivery, ownerId) {
 
   if (idempotencyKey !== undefined && (
     typeof idempotencyKey !== "string" ||
@@ -369,7 +371,7 @@ async function createWebsiteOrderInternal(payload, idempotencyKey, prepareSnapsh
   const key = idempotencyKey?.toLowerCase() || randomUUID();
   const normalized = normalizeWebsiteOrder(payload);
   const hash = createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
-  const completed = await persistWebsiteOrder(key, hash, null, prepareSnapshotDelivery ? null : undefined);
+  const completed = await persistWebsiteOrder(key, hash, null, prepareSnapshotDelivery ? null : undefined, ownerId);
   if (completed) return completed;
 
   const {
@@ -507,7 +509,7 @@ async function createWebsiteOrderInternal(payload, idempotencyKey, prepareSnapsh
       external_posting_number: null,
       status: "calculated",
     },
-  }, snapshotDelivery?.snapshots);
+  }, snapshotDelivery?.snapshots, ownerId);
 
 }
 

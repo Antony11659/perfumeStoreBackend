@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import Fastify from "fastify";
+import { bearerToken } from "../src/modules/website/websiteAuthRoutes.js";
+import { createWebsiteAuthService } from "../src/modules/website/websiteAuthService.js";
+import { websiteCustomerBearer } from "../src/modules/website/websiteAuthSchemas.js";
 import swagger from "@fastify/swagger";
 
 const root = new URL("../src/modules/", import.meta.url);
@@ -132,9 +135,17 @@ export async function verifyDynamicCheckoutFixture(t, service, sql) {
 
   const app = Fastify();
   t.after(() => app.close());
-  await app.register(swagger, { openapi: { info: { title: "Website fixture", version: "1" } } });
+  await app.register(swagger, { openapi: { components: { securitySchemes: { websiteCustomerBearer } }, info: { title: "Website fixture", version: "1" } } });
   await app.register(deliveryRoutes, { prefix: "/website/delivery" });
-  await app.register(orderRoutes, { prefix: "/website" });
+  const auth = createWebsiteAuthService({ db: service,
+    config: { version: "fixture", peppers: new Map([["fixture", randomBytes(32)]]), rateKey: randomBytes(32) } });
+  const credentials = { phone: "+79990007990", pin: "246813" };
+  await auth.register(credentials);
+  const customerToken = await auth.login(credentials);
+  const ownerId = await auth.checkoutCustomerId(customerToken);
+  assert.ok(ownerId);
+  await app.register(orderRoutes, { prefix: "/website",
+    resolveCheckoutOwner: request => auth.checkoutCustomerId(bearerToken(request)) });
   await app.register(orderRoutes);
   await app.register(paymentRoutes);
   await app.ready();
@@ -167,8 +178,8 @@ export async function verifyDynamicCheckoutFixture(t, service, sql) {
     customer: { name: "Fixture", phone: "+79990000000", city: "Fixture", address: "Fixture" },
     delivery: { provider: "ozon", deliveryPointId: "42", quoteMode: "snapshot" }, items, promoCode,
   });
-  const submit = (payload, key) => app.inject({
-    method: "POST", url: "/website/orders", headers: { "idempotency-key": key }, payload,
+  const submit = (payload, key, sessionToken) => app.inject({
+    method: "POST", url: "/website/orders", headers: { "idempotency-key": key, ...(sessionToken && { authorization: `Bearer ${sessionToken}` }) }, payload,
   });
 
   delete env.WEBSITE_OZON_DELIVERY_DYNAMIC_CHECKOUT_ENABLED;
@@ -215,13 +226,18 @@ export async function verifyDynamicCheckoutFixture(t, service, sql) {
     const declaredValue = changedPrice ? 1020 : estimatedValue;
     const key = randomUUID();
     const payload = orderPayload(items, promoCode);
-    const result = await submit(payload, key);
+    const sessionToken = dimensions === medium ? customerToken : undefined;
+    const result = await submit(payload, key, sessionToken);
     assert.equal(result.statusCode, 201, result.body);
     const { order, paymentAccessToken } = result.json();
     if (changedPrice) sql("UPDATE public.prices SET website_price = 200 WHERE volume_ml = 10");
     assert.equal(order.total, declaredValue);
     const beforeReplay = calls.length;
-    assert.deepEqual((await submit(payload, key)).json().order, order);
+    assert.deepEqual((await submit(payload, key, sessionToken)).json().order, order);
+    if (sessionToken) {
+      assert.equal(sql(`SELECT owner_customer_id FROM public.website_orders WHERE id = ${order.id}`), ownerId);
+      assert.equal((await submit(payload, key)).statusCode, 409);
+    }
     assert.equal(calls.length, beforeReplay);
     const stored = dbData(await service.from("website_order_deliveries")
       .select("checkout_parcel_snapshot,quote_snapshot").eq("order_id", order.id).single());

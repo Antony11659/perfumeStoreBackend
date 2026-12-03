@@ -97,7 +97,7 @@ async function estimatePricedDelivery({ phone, deliveryPointId, items, promoCode
   };
 }
 
-export async function createWebsiteOrderWithDeliverySnapshots(payload, idempotencyKey, { requireRollout = false } = {}) {
+export async function createWebsiteOrderWithDeliverySnapshots(payload, idempotencyKey, { requireRollout = false, ownerId = null } = {}) {
   return createWebsiteOrderWithSnapshots(payload, idempotencyKey, async (input) => {
     if (requireRollout) await requireWebsiteDynamicCheckoutConfig();
     const { pricing, delivery } = await estimatePricedDelivery(input);
@@ -125,5 +125,5 @@ export async function createWebsiteOrderWithDeliverySnapshots(payload, idempoten
         },
       },
     };
-  });
+  }, ownerId);
 }

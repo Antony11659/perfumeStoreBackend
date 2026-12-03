@@ -3,8 +3,9 @@ export const createWebsiteOrderSchema = {
 
   summary: "Create website order",
 
+  security: [{ websiteCustomerBearer: [] }, {}],
   description:
-    "Creates a new order from the LaDePurfum website. Prices, totals and delivery details are calculated by the backend. Send a stable Idempotency-Key UUID for one checkout attempt. Completed retries return the original response with HTTP 201. Different requests with the same key return 409. ORDER_IN_PROGRESS (409) and persistence failures (503) require retrying the same key and body; a timeout does not prove rollback. New purchases containing archived perfumes return WEBSITE_PERFUME_ARCHIVED (409). During compatibility rollout, omitted keys are accepted without retry deduplication.",
+    "Creates a new order from the LaDePurfum website. Prices, totals and delivery details are calculated by the backend. Send a stable Idempotency-Key UUID for one checkout attempt. Completed retries return the original response with HTTP 201. A supplied bearer must identify an active customer session. A different request, customer, or guest state with the same key returns 409. ORDER_IN_PROGRESS (409) and persistence failures (503) require retrying the same key and body; a timeout does not prove rollback. New purchases containing archived perfumes return WEBSITE_PERFUME_ARCHIVED (409). During compatibility rollout, omitted keys are accepted without retry deduplication.",
 
   headers: {
     type: "object",
@@ -254,7 +255,13 @@ export const createWebsiteOrderSchema = {
        500
     ========================= */
 
+    401: {
+      type: "object", description: "Supplied customer session is invalid, expired or revoked.",
+      properties: { success: { type: "boolean" }, code: { type: "string" }, message: { type: "string" } },
+    },
+
     409: {
+      description: "Conflicting checkout payload or purchase owner, concurrent finalization, or archived perfume.",
       type: "object",
       properties: {
         success: { type: "boolean" },

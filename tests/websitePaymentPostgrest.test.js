@@ -305,6 +305,7 @@ test("website payment over disposable PostgREST", {
         "20261202010000_website_order_customer_association.sql",
         "20261202020000_website_customer_auth.sql",
         "20261202030000_website_customer_profile.sql",
+        "20261202040000_website_checkout_purchase_owner.sql",
       ]) sql(read(`supabase/migrations/${migration}`));
       sql(`
         ALTER TABLE public.website_orders ALTER COLUMN created_at SET DEFAULT now();
@@ -357,6 +358,7 @@ test("website payment over disposable PostgREST", {
           origin: "https://ladeparfume.ru", ...(token && { authorization: `Bearer ${token}` }),
         },
       });
+      const accountId = sql("SELECT id FROM public.customers WHERE phone = '+79990000000'");
       const registration = await send("register", { ...payload, name: "Do not replace fixture name" });
       assert.equal(registration.statusCode, 204, registration.body);
       assert.equal((await send("register", { ...payload, pin: "999999" })).statusCode, 204);
@@ -372,20 +374,21 @@ test("website payment over disposable PostgREST", {
         WHERE c.phone = '+79990000000';
       `), "1|t");
       assert.deepEqual((await send("session", undefined, sessionToken)).json(), {
-        authenticated: true, customer: { name: "Do not replace fixture name", phone: payload.phone },
+        authenticated: true, customer: { id: accountId, name: "Do not replace fixture name", phone: payload.phone },
       });
       const updated = await send("profile", { name: "Account name" }, sessionToken);
       assert.equal(updated.statusCode, 200);
-      assert.deepEqual(updated.json(), { customer: { name: "Account name", phone: payload.phone } });
-      sql("UPDATE public.customer_sessions SET expires_at = now() + interval '1 day'");
+      assert.deepEqual(updated.json(), { customer: { id: accountId, name: "Account name", phone: payload.phone } });
+      const fixtureSession = "WHERE customer_id = (SELECT id FROM public.customers WHERE phone = '+79990000000')";
+      sql("UPDATE public.customer_sessions SET expires_at = now() + interval '1 day' " + fixtureSession);
       const renewed = await send("session", undefined, sessionToken);
-      assert.deepEqual(renewed.json(), { authenticated: true, customer: { name: "Account name", phone: payload.phone } });
-      assert.equal(sql("SELECT expires_at > now() + interval '89 days' FROM public.customer_sessions"), "t");
+      assert.deepEqual(renewed.json(), { authenticated: true, customer: { id: accountId, name: "Account name", phone: payload.phone } });
+      assert.equal(sql("SELECT expires_at > now() + interval '89 days' FROM public.customer_sessions " + fixtureSession), "t");
       const logout = await send("logout", undefined, sessionToken);
       assert.equal(logout.statusCode, 204, logout.body);
       assert.equal(logout.body, "");
       assert.deepEqual((await send("session", undefined, sessionToken)).json(), { authenticated: false });
-      assert.equal(sql("SELECT revoked_at IS NOT NULL FROM public.customer_sessions"), "t");
+      assert.equal(sql("SELECT revoked_at IS NOT NULL FROM public.customer_sessions " + fixtureSession), "t");
       assert.equal((await send("login", { ...payload, pin: "999999" })).statusCode, 401);
       assert.equal((await send("login", { ...payload, pin: "999999" })).statusCode, 401);
       const limited = await send("login", payload);

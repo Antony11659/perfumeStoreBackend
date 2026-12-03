@@ -15,7 +15,7 @@ import {
   
   
   export default async function websiteOrdersRoutes(
-    fastify
+    fastify, { resolveCheckoutOwner }
   ) {
   
     fastify.post(
@@ -46,6 +46,17 @@ import {
   
         try {
   
+          let ownerId = null;
+          if (request.headers.authorization !== undefined) {
+            try {
+              if (!resolveCheckoutOwner) throw new Error();
+              ownerId = await resolveCheckoutOwner(request);
+            } catch {
+              return reply.code(503).send({ success: false, code: "AUTH_UNAVAILABLE", message: "Session validation is unavailable." });
+            }
+            if (!ownerId) return reply.header("WWW-Authenticate", "Bearer").code(401)
+              .send({ success: false, code: "AUTH_SESSION_INVALID", message: "A valid customer session is required." });
+          }
           const duplicateKey = request.raw.rawHeaders.filter(
             (value, index) => index % 2 === 0 && value.toLowerCase() === "idempotency-key"
           ).length > 1;
@@ -55,9 +66,9 @@ import {
           let response;
           if (request.body.delivery.quoteMode === "snapshot") {
             const { createWebsiteOrderWithDeliverySnapshots } = await import("./websiteDynamicDeliveryService.js");
-            response = await createWebsiteOrderWithDeliverySnapshots(request.body, key, { requireRollout: true });
+            response = await createWebsiteOrderWithDeliverySnapshots(request.body, key, { requireRollout: true, ownerId });
           } else {
-            response = await createWebsiteOrder(request.body, key);
+            response = await createWebsiteOrder(request.body, key, ownerId);
           }
           if (!websiteOzonPayEnabled) return reply.code(201).send(response);
 

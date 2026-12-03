@@ -132,10 +132,12 @@ export function createWebsiteAuthService({ db, config, now = Date.now }) {
     if (!credential) throw new Error("Missing customer credential");
     const customer = await database(db.from("customers").select("phone").eq("id", id).maybeSingle());
     if (!customer) throw new Error("Missing customer account");
-    return { name: credential.display_name ?? null, phone: customer.phone };
+    return { id, name: credential.display_name ?? null, phone: customer.phone };
   }
 
   return {
+    checkoutCustomerId: (token) => sessionCustomerId(token, false),
+
     async consumeLimits(phone, ip) {
       const limits = await Promise.all(Object.entries(ip ? { phone, ip } : { phone }).map(async ([scope, value]) => {
         const accepted = await database(db.rpc("consume_website_auth_rate_limit_v1", {
