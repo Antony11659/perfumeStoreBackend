@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -367,6 +367,52 @@ test("website payment over disposable PostgREST", {
       const { sessionToken } = login.json();
       assert.match(sessionToken, /^[A-Za-z0-9_-]{43}$/);
       assert.deepEqual(login.json(), { authenticated: true, sessionToken });
+      await t.test("customer history embeds catalog and delivery data only for owned orders", async () => {
+        const [ownedId, guestId] = sql(`
+          SELECT min(id) FILTER (WHERE owner_customer_id IS NOT NULL),
+            min(id) FILTER (WHERE owner_customer_id IS NULL)
+          FROM public.website_orders WHERE customer_id = '${accountId}';
+        `).split("|").map(Number);
+        assert.ok(ownedId && guestId);
+        const ownerSessionBytes = randomBytes(32);
+        const ownerSession = ownerSessionBytes.toString("base64url");
+        const ownerSessionHash = createHash("sha256").update(ownerSessionBytes).digest("hex");
+        sql(`
+          INSERT INTO public.customer_sessions (token_hash, customer_id, expires_at)
+          SELECT decode('${ownerSessionHash}', 'hex'), owner_customer_id, now() + interval '1 day'
+          FROM public.website_orders WHERE id = ${ownedId};
+          CREATE TABLE public.brands (id bigint PRIMARY KEY, name text);
+          ALTER TABLE public.perfumes ADD COLUMN brand_id bigint REFERENCES public.brands;
+          CREATE TABLE public.perfume_images (id bigint PRIMARY KEY, perfume_id bigint REFERENCES public.perfumes,
+            image_url text, is_primary boolean, sort_order integer);
+          INSERT INTO public.brands VALUES (1, 'Fixture Brand');
+          UPDATE public.perfumes SET brand_id = 1;
+          INSERT INTO public.perfume_images VALUES
+            (1, 1, 'https://example.invalid/secondary', false, 1),
+            (2, 1, 'https://example.invalid/primary', true, 2);
+          GRANT SELECT ON public.brands, public.perfume_images TO service_role;
+          NOTIFY pgrst, 'reload schema';
+        `);
+        const history = (suffix = "", bearer = ownerSession) => app.inject({
+          url: "/website/customer/orders" + suffix,
+          headers: { authorization: `Bearer ${bearer}` },
+        });
+        const result = await waitFor("order history schema reload", async () => {
+          const response = await history("?pageSize=1");
+          assert.equal(response.statusCode, 200, response.body);
+          return response.json();
+        });
+        assert.deepEqual(result.orders.map(({ id }) => id), [ownedId]);
+        const [order] = result.orders;
+        assert.equal(order.items[0].brand, "Fixture Brand");
+        assert.equal(order.items[0].imageUrl, "https://example.invalid/primary");
+        assert.ok(order.deliveries.length);
+        assert.deepEqual((await history("/" + ownedId)).json(), { order });
+        assert.equal((await history("/" + ownedId, sessionToken)).statusCode, 404);
+        assert.equal((await history("/" + guestId, sessionToken)).statusCode, 404);
+        assert.equal((await history("/" + guestId)).statusCode, 404);
+        assert.deepEqual((await history("?pageSize=1&page=2")).json().orders, []);
+      });
       assert.equal(sql(`
         SELECT count(*), bool_and(c.name = 'Fixture' AND c.phone_verified_at IS NULL
           AND octet_length(s.token_hash) = 32 AND s.revoked_at IS NULL)

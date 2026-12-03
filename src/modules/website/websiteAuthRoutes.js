@@ -1,6 +1,8 @@
 import { isIP, SocketAddress } from "node:net";
 import { websiteAuthSchemas } from "./websiteAuthSchemas.js";
 import { createWebsiteAuthService, normalizeWebsiteAuthPhone, websiteAuthRateLimit } from "./websiteAuthService.js";
+import { getWebsiteCustomerOrder, listWebsiteCustomerOrders } from "./websiteCustomerOrders.js";
+import { websiteCustomerOrderSchemas } from "./websiteCustomerOrderSchemas.js";
 
 const allowedOrigins = new Set(["https://ladeparfume.ru", "https://www.ladeparfume.ru"]);
 
@@ -105,5 +107,28 @@ export default async function websiteAuthRoutes(fastify, { db, config, now = Dat
     if (!customer) return reply.header("WWW-Authenticate", "Bearer")
       .code(401).send({ code: "AUTH_REQUIRED", message: "Valid customer session required." });
     return { customer };
+  });
+
+  const requireOrderOwner = async (request, reply) => {
+    const ownerId = await auth.checkoutCustomerId(bearerToken(request));
+    if (!ownerId) reply.header("WWW-Authenticate", "Bearer")
+      .code(401).send({ code: "AUTH_REQUIRED", message: "Valid customer session required." });
+    return ownerId;
+  };
+  fastify.get("/customer/orders", {
+    exposeHeadRoute: false, schema: websiteCustomerOrderSchemas.list,
+  }, async (request, reply) => {
+    const ownerId = await requireOrderOwner(request, reply);
+    if (!ownerId) return;
+    return listWebsiteCustomerOrders(db, ownerId, request.query);
+  });
+  fastify.get("/customer/orders/:orderId", {
+    exposeHeadRoute: false, schema: websiteCustomerOrderSchemas.detail,
+  }, async (request, reply) => {
+    const ownerId = await requireOrderOwner(request, reply);
+    if (!ownerId) return;
+    const order = await getWebsiteCustomerOrder(db, ownerId, request.params.orderId);
+    if (!order) return error(reply, 404, "ORDER_NOT_FOUND", "Order not found.");
+    return { order };
   });
 }
