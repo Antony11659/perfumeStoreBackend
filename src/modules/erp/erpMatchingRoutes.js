@@ -1,6 +1,6 @@
 import { createOzonClient } from "../ozon/ozonClient.js";
 import { bigint, createSku, errorSchema, maxId, object, skuFailure, skuText, standardErrors, text, uuid, volume } from "./erpSkuRoutes.js";
-import { compareProducts, fetchVisibleProducts, readComparison, readComparisonCatalog, readDetachedSkus, readShops } from "./skuMatchingService.js";
+import { compareProducts, fetchNonArchivedProducts, fetchProductAttributes, fetchProductAttributesBatch, fetchSkuProductEvidence, ignoreTable, readIgnoredSkus, readComparison, readComparisonCatalog, readShops } from "./skuMatchingService.js";
 
 const nullable = schema => ({ ...schema, nullable: true });
 const array = items => ({ type: "array", items });
@@ -8,7 +8,7 @@ const count = { type: "integer", minimum: 0 };
 const flag = { type: "boolean" };
 const stamps = nullable({ ...text, format: "date-time" });
 const status = { ...text, enum: ["matched", "unmatched", "otherShop", "inactive", "archived", "ambiguous", "catalogConflict"] };
-const stats = object({ total: count, matched: count, unmatched: count, conflicts: count, completion: { type: "number" } });
+const stats = object({ total: count, matched: count, unmatched: count, conflicts: count, ignored: count, completion: { type: "number" } });
 const shopSchema = object({
   id: uuid, name: text, marketplace: text, is_active: flag,
   state: { ...text, enum: ["notSynced", "syncing", "ready", "error", "unsupported"] },
@@ -16,9 +16,12 @@ const shopSchema = object({
 });
 const suggestion = object({ perfumeId: nullable(bigint), perfumeName: nullable(text), brandName: nullable(text),
   volumeMl: nullable(volume), extractedVolume: nullable(count) });
+const attributes = object({ brands: array(text), volumesMl: array(text) });
 const row = object({
   sku: skuText, name: text, offerId: nullable(text), imageUrl: nullable(text),
-  status, suggestion: nullable(suggestion),
+  status, suggestion: nullable(suggestion), productStatus: nullable(text), statusDescription: nullable(text),
+  removedFromSale: flag, ignored: flag, attributes: nullable(attributes),
+  mapping: nullable(object({ perfumeId: bigint, perfumeName: nullable(text), shopName: nullable(text), volumeMl: volume })),
 });
 const batchRecord = object({ sku: skuText, perfume_id: bigint, volume_ml: volume });
 const batchResult = object({ sku: skuText, status: { ...text, enum: ["registered", "alreadyRegistered", "conflict", "error"] },
@@ -33,11 +36,11 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     const revision = ++comparisonRevision;
     const ready = [...snapshots].filter(([, entry]) => entry.state === "ready");
     if (!ready.length) return;
-    const [mappings, perfumes, detached] = await readComparisonCatalog(db);
+    const catalog = await readComparisonCatalog(db);
     if (revision !== comparisonRevision) return;
     for (const [shopId, entry] of ready) {
       if (snapshots.get(shopId) === entry) {
-        entry.comparison = compareProducts(shopId, entry.products, mappings, perfumes, detached);
+        entry.comparison = compareProducts(shopId, entry.products, ...catalog);
       }
     }
   }
@@ -65,9 +68,9 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
       try {
         let client;
         try { client = ozonFactory(shop.code); } catch { throw new Error("Marketplace credentials are unavailable for this shop."); }
-        const products = await fetchVisibleProducts(client);
+        const products = await fetchNonArchivedProducts(client);
         const comparison = await readComparison(db, shop.id, products);
-        Object.assign(entry, { state: "ready", lastSync: new Date().toISOString(), products, comparison });
+        Object.assign(entry, { state: "ready", lastSync: new Date().toISOString(), products, comparison, client });
       } catch (error) {
         const safe = /^(Marketplace |Internal catalog data )/.test(error.message);
         Object.assign(entry, { state: "error", message: safe ? error.message : "Shop synchronization failed." });
@@ -99,7 +102,7 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
   }, async () => (await readShops(db)).map(summary));
 
   route("POST", "/marketplaces/sync", "Queue read-only marketplace synchronization", {
-    description: "Queues one shop or all Ozon shops. Poll the shop list for completion. Counts are published only after fetching every visible product page and its details.",
+    description: "Queues one shop or all Ozon shops. Poll the shop list for completion. Counts are published only after fetching every product page and checking product archive status.",
     body: object({ shopId: uuid }, []), response: { 202: array(shopSchema) },
   }, async ({ body }, reply) => {
     const shops = await readShops(db);
@@ -112,14 +115,16 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
   const params = object({ shopId: uuid });
   route("GET", "/marketplaces/shops/:shopId/matching", "Get matching results for the last marketplace sync using the current catalog", {
     params,
-    description: "Includes persisted detached SKUs, even when they are absent from the latest marketplace snapshot.",
+    description: "Includes non-archived Ozon products, including products without stock.",
     querystring: object({
       page: { type: "integer", minimum: 1, default: 1 },
       pageSize: { type: "integer", minimum: 1, maximum: 100, default: 25 },
-      status,
+      status: { ...status, enum: [...status.enum, "conflicts", "ignored"] },
+      sale: { ...text, enum: ["eligible", "removed"], default: "eligible" },
+      includeAttributes: flag,
       q: { ...text, maxLength: 100 },
     }, []),
-    response: { 200: object({ items: array(row), total: count, stats, lastSync: stamps, page: count, pageSize: count }),
+    response: { 200: object({ items: array(row), total: count, stats, ignoreAvailable: flag, lastSync: stamps, page: count, pageSize: count }),
       404: errorSchema("Shop not found") },
   }, async ({ params, query }, reply) => {
     const entry = snapshots.get(params.shopId);
@@ -129,16 +134,75 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     }
     const term = query.q?.trim().toLowerCase();
     const comparison = await readComparison(db, params.shopId, ready ? entry.products : []);
-    const rows = comparison.rows.filter(item => (!query.status || item.status === query.status) && (
-      !term || [item.name, item.sku, item.offerId].some(value => value?.toLowerCase().includes(term))
-    ));
+    const rows = comparison.rows.filter(item => {
+      const inStatus = query.status === "ignored" ? item.ignored : !item.ignored &&
+        (!query.status || (query.status === "conflicts"
+          ? !["matched", "unmatched"].includes(item.status) : item.status === query.status));
+      const inSale = query.status === "ignored" || Boolean(item.removedFromSale) === (query.sale === "removed");
+      return inStatus && inSale && (!term || [item.name, item.sku, item.offerId].some(value => value?.toLowerCase().includes(term)));
+    });
     const offset = (query.page - 1) * query.pageSize;
-    return { items: rows.slice(offset, offset + query.pageSize), total: rows.length, stats: comparison.stats,
+    const page = rows.slice(offset, offset + query.pageSize);
+    const productIds = [...new Set(page.filter(item => !item.catalogCollision).map(item => item.productId))];
+    const enrichment = ready && query.includeAttributes && productIds.length
+      ? await fetchProductAttributesBatch(entry.client, productIds, AbortSignal.timeout(5000)).catch(() => null)
+      : null;
+    const items = page.map(item => ({ ...item, attributes: enrichment?.get(item.productId) ?? null }));
+    return { items, total: rows.length, stats: comparison.stats, ignoreAvailable: comparison.ignoreAvailable,
       lastSync: ready ? entry.lastSync : null, page: query.page, pageSize: query.pageSize };
   });
 
+  route("GET", "/marketplaces/shops/:shopId/matching/:sku/attributes", "Get Ozon brand and volume attributes", {
+    params: object({ shopId: uuid, sku: skuText }),
+    response: { 200: object({ brands: array(text), volumesMl: array(text) }) },
+  }, async ({ params }, reply) => {
+    const entry = snapshots.get(params.shopId);
+    const product = entry?.state === "ready" && entry.products.find(row => row.sku === params.sku);
+    if (!product || product.catalogCollision) {
+      return reply.code(404).send({ code: "ERP_SKU_SCOPE", message: "This SKU is unavailable in the current shop snapshot." });
+    }
+    return fetchProductAttributes(entry.client, product.productId);
+  });
+
+  route("GET", "/marketplaces/shops/:shopId/products/:sku", "Read current Ozon product evidence for a shop SKU", {
+    params: object({ shopId: uuid, sku: skuText }),
+    response: { 200: object({
+      sku: skuText, name: nullable(text), offerId: nullable(text), imageUrl: nullable(text),
+      productStatus: nullable(text), statusDescription: nullable(text), isArchived: nullable(flag),
+      attributes: nullable(object({ brands: array(text), volumesMl: array(text) })),
+    }) },
+  }, async ({ params }, reply) => {
+    const shop = (await readShops(db)).find(item => item.id === params.shopId);
+    if (!shop || shop.marketplace.toLowerCase() !== "ozon") {
+      return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Ozon shop not found." });
+    }
+    const evidence = await fetchSkuProductEvidence(ozonFactory(shop.code), params.sku);
+    return evidence ?? reply.code(404).send({ code: "ERP_OZON_PRODUCT_NOT_FOUND", message: "Ozon product unavailable." });
+  });
+
+  route("PUT", "/marketplaces/shops/:shopId/ignored/:sku", "Set an ERP queue exclusion", {
+    params: object({ shopId: uuid, sku: skuText }),
+    body: object({ ignored: flag }),
+    response: { 200: object({ ignored: flag }) },
+  }, async ({ params, body }, reply) => {
+    const entry = snapshots.get(params.shopId);
+    if (entry?.state !== "ready" || !entry.products.some(row => row.sku === params.sku)) {
+      return reply.code(409).send({ code: "ERP_SYNC_REQUIRED", message: "Refresh this shop to update its queue." });
+    }
+    const table = db.from(ignoreTable);
+    const { error } = await (body.ignored
+      ? table.upsert({ shop_id: params.shopId, sku: params.sku }, { onConflict: "shop_id,sku", ignoreDuplicates: true })
+      : table.delete().eq("shop_id", params.shopId).eq("sku", params.sku));
+    if (error) {
+      return reply.code(503).send({ code: "ERP_MATCHING_UNAVAILABLE", message: "Could not save this queue preference." });
+    }
+    try { await refreshComparisons(); }
+    catch { /* The preference is already persisted. The matching read can retry. */ }
+    return { ignored: body.ignored };
+  });
+
   route("POST", "/marketplaces/shops/:shopId/mappings/batch", "Register explicitly approved internal mappings", {
-    description: "Accepts SKUs from the current shop snapshot or the persisted unmatched collection. Each row commits independently and conflicts preserve existing mappings.",
+    description: "Accepts non-archived SKUs from the current shop snapshot. Each row commits independently and conflicts preserve existing mappings.",
     params, body: object({ records: { ...array(batchRecord), minItems: 1, maxItems: 50 } }),
     response: { 200: object({ results: array(batchResult), comparisonRefreshed: flag }) },
   }, async ({ params, body }, reply) => {
@@ -148,14 +212,16 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
       return reply.code(400).send({ code: "ERP_INVALID_BATCH", message: "Use valid perfume IDs and include each SKU once." });
     }
     const scope = new Map((entry?.state === "ready" ? entry.products : []).map(product => [product.sku, product]));
-    for (const row of await readDetachedSkus(db)) {
-      if (row.shop_id === params.shopId && !scope.has(row.sku)) scope.set(row.sku, row);
-    }
+    const ignored = new Set((await readIgnoredSkus(db) ?? []).filter(row => row.shop_id === params.shopId).map(row => row.sku));
     const results = [];
     for (const record of body.records) {
       const sku = record.sku.trim();
       if (!scope.has(sku) || scope.get(sku).catalogCollision) {
         results.push({ sku, status: "conflict", code: "ERP_SKU_SCOPE", message: "This SKU is outside the shop snapshot or is duplicated in the marketplace.", mappingId: null });
+        continue;
+      }
+      if (ignored.has(sku)) {
+        results.push({ sku, status: "conflict", code: "ERP_SKU_IGNORED", message: "Restore this SKU to the queue before linking it.", mappingId: null });
         continue;
       }
       let outcome;

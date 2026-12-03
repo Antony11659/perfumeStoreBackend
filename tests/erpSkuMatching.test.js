@@ -6,7 +6,7 @@ import { requireErpStaff } from "../src/modules/erp/erpAuth.js";
 import { erpBearer } from "../src/modules/erp/erpRoutes.js";
 import erpSkuRoutes from "../src/modules/erp/erpSkuRoutes.js";
 import erpMatchingRoutes from "../src/modules/erp/erpMatchingRoutes.js";
-import { compareProducts, fetchVisibleProducts, suggestMatch } from "../src/modules/erp/skuMatchingService.js";
+import { compareProducts, fetchNonArchivedProducts, suggestMatch } from "../src/modules/erp/skuMatchingService.js";
 
 const shop = { id: "aaaaaaaa-0000-4000-8000-000000000001", name: "Test shop", marketplace: "Ozon", code: "fixture", is_active: true };
 const other = "aaaaaaaa-0000-4000-8000-000000000002";
@@ -16,27 +16,49 @@ const mappingId = "bbbbbbbb-0000-4000-8000-000000000001";
 const staff = { authorization: "Bearer fixture.staff.token" };
 const options = {
   post: async (path, body) => {
-    if (path === "/v3/product/list") return { result: body.last_id
-      ? { items: [{ product_id: 2, sku: "456" }], total: 2, last_id: "next" }
-      : { items: [{ product_id: 1, sku: "123", offer_id: "offer-123" }], total: 2, last_id: "next" } };
-    return { items: body.product_id.map(id => ({ id, name: "Louis Vuitton Imagination 10 мл", primary_image: ["https://cdn.example/fixture.jpg"] })) };
+    if (path === "/v3/product/list") {
+      if (body.filter.visibility === "REMOVED_FROM_SALE") return {
+        result: { items: [{ product_id: 2 }], total: 1, last_id: "" },
+      };
+      assert.equal(body.filter.visibility, "ALL");
+      return { result: body.last_id
+        ? { items: [{ product_id: 2, sku: "456" }, { product_id: 3, sku: "789" }], total: 3, last_id: "next" }
+        : { items: [{ product_id: 1, sku: "123", offer_id: "Hayati 1.17" }], total: 3, last_id: "next" } };
+    }
+    if (path === "/v4/product/info/attributes") {
+      assert.deepEqual(body.filter.product_id, ["1"]);
+      return { result: [{ id: 1, attributes: [
+        { id: 85, values: [{ value: "Listing brand" }] },
+        { id: 8163, values: [{ value: "10" }] },
+        { id: 8962, values: [{ value: "1.17" }] },
+      ] }] };
+    }
+    return { items: body.product_id.map(id => ({
+      id, name: "Louis Vuitton Imagination 10 мл", primary_image: ["https://cdn.example/fixture.jpg"],
+      is_archived: id === "3", visibility_details: { has_stock: false },
+      statuses: { status_name: "Ready for sale", status_description: "Out of stock" },
+    })) };
   },
 };
 
 test("paginates small pages, retrieves metadata and retries a bounded rate limit", async () => {
   const calls = [];
   const waits = [];
-  const products = await fetchVisibleProducts({ post: async (...args) => {
+  const products = await fetchNonArchivedProducts({ post: async (...args) => {
     calls.push(args[0]);
     if (calls.length === 1) throw Error('Ozon API error for shop "fixture" 429: fixture');
     return options.post(...args);
   } }, async delay => waits.push(delay));
-  assert.equal(calls.filter(path => path === "/v3/product/list").length, 3);
+  assert.equal(calls.filter(path => path === "/v3/product/list").length, 4);
   assert.deepEqual(waits, [1000]);
   assert.deepEqual(products.map(row => row.sku), ["123", "456"]);
-  assert.equal(products[0].offerId, "offer-123");
+  assert.equal(products[0].offerId, "Hayati 1.17");
+  assert.equal(products[0].productStatus, "Ready for sale");
+  assert.equal(products[0].statusDescription, "Out of stock");
   assert.ok(products[0].imageUrl);
-  await assert.rejects(fetchVisibleProducts({ post: async () => ({ result: { total: 3, items: [], last_id: "" } }) }), /ended before/);
+  assert.equal(products[0].removedFromSale, false);
+  assert.equal(products[1].removedFromSale, true);
+  await assert.rejects(fetchNonArchivedProducts({ post: async () => ({ result: { total: 3, items: [], last_id: "" } }) }), /ended before/);
 });
 
 test("distinguishes conflicts and requires a unique name and a compatible volume for complete suggestions", () => {
@@ -50,7 +72,7 @@ test("distinguishes conflicts and requires a unique name and a compatible volume
   const products = [..."abcdefghi"].map(sku => ({ sku, name: "Louis Vuitton Imagination 10 ml", catalogCollision: sku === "i" }));
   const { rows, stats } = compareProducts(shop.id, products, mappings, [perfume]);
   assert.deepEqual(rows.map(row => row.status), ["matched", "otherShop", "inactive", "archived", "ambiguous", "ambiguous", "unmatched", "unmatched", "catalogConflict"]);
-  assert.deepEqual(stats, { total: 9, matched: 1, unmatched: 2, conflicts: 6, completion: 11.11 });
+  assert.deepEqual(stats, { total: 9, matched: 1, unmatched: 2, conflicts: 6, ignored: 0, completion: 11.11 });
   assert.equal(rows[6].suggestion.volumeMl, 10);
   assert.equal(suggestMatch("Imagination 10 ml and 20 ml", [perfume]).volumeMl, null);
   assert.equal(suggestMatch("Imagination 10 ml", [perfume, { ...perfume, id: "2", brand: { name: "Other" } }]).perfumeId, null);
@@ -62,9 +84,23 @@ test("staff protects all routes and batch replay does not overwrite changed or c
   const mapped = [];
   const detached = [{ id: mappingId, sku: "789", shop_id: shop.id }];
   let archived = false;
+  let ignoreTableAvailable = true;
+  const ignored = [];
   const calls = [];
+  const evidenceCalls = [];
   const db = {
-    from: table => ({ select: () => {
+    from: table => ({
+      upsert: async (row) => {
+        if (!ignored.some(item => item.sku === row.sku && item.shop_id === row.shop_id)) ignored.push(row);
+        return {};
+      },
+      delete: () => ({ eq: (field, shopId) => ({ eq: async (_key, sku) => {
+        assert.equal(field, "shop_id");
+        const index = ignored.findIndex(row => row.sku === sku && row.shop_id === shopId);
+        if (index >= 0) ignored.splice(index, 1);
+        return {};
+      } }) }),
+      select: () => {
       const query = {
         order: () => query,
         eq(column, value) {
@@ -73,7 +109,8 @@ test("staff protects all routes and batch replay does not overwrite changed or c
           assert.equal(value, false);
           return query;
         },
-        range: async () => ({ data: { shops: [shop], perfumes: archived ? [] : [perfume], shop_products: mapped, erp_unmatched_skus: detached }[table] }),
+        range: async () => table === "erp_ignored_marketplace_skus" && !ignoreTableAvailable
+          ? { error: { code: "PGRST205" } } : ({ data: { erp_ignored_marketplace_skus: ignored, shops: [shop], perfumes: archived ? [] : [perfume], shop_products: mapped, erp_unmatched_skus: detached }[table] }),
       };
       return query;
     } }),
@@ -98,34 +135,82 @@ test("staff protects all routes and batch replay does not overwrite changed or c
   await app.register(async router => {
     router.addHook("onRequest", requireErpStaff(async token => ({ data: { user: { id: "fixture", app_metadata: { erp_staff: token === "fixture.staff.token" } } } })));
     await router.register(erpSkuRoutes, { db });
-    await router.register(erpMatchingRoutes, { db, ozonFactory: () => options });
+    await router.register(erpMatchingRoutes, { db, ozonFactory: code => ({
+      post: async (path, body) => {
+        assert.equal(code, shop.code);
+        if (!body.sku) return options.post(path, body);
+        evidenceCalls.push(body.sku[0]);
+        return { items: body.sku[0] === "123" ? [{
+          id: "1", sku: "123", name: "Full Ozon title", offer_id: "Hayati 1.17", is_archived: true,
+          primary_image: ["https://cdn.example/primary.jpg"], statuses: { status_name: "Archived" },
+        }] : body.sku[0] === "456" ? [{
+          id: "2", sku: "456", is_archived: false,
+        }] : [] };
+      },
+    }) });
   }, { prefix: "/erp" });
   const base = "/erp/marketplaces/shops";
   const batch = base + "/" + shop.id + "/mappings/batch";
   const skuPath = "/erp/perfumes/" + perfume.id + "/skus";
   const request = (method, url, payload) => app.inject({ method, url, headers: staff, payload });
   for (const [method, url] of [["POST",batch], ["GET",base], ["POST","/erp/marketplaces/sync"], ["GET",base+"/"+shop.id+"/matching"],
-    ["POST",skuPath], ["PATCH",skuPath+"/"+mappingId], ["DELETE",skuPath+"/"+mappingId]]) {
+    ["GET",base+"/"+shop.id+"/matching/123/attributes"], ["GET",base+"/"+shop.id+"/products/123"], ["PUT",base+"/"+shop.id+"/ignored/123"], ["POST",skuPath], ["PATCH",skuPath+"/"+mappingId], ["DELETE",skuPath+"/"+mappingId]]) {
     assert.equal((await app.inject({ method, url })).statusCode, 401);
     assert.equal((await app.inject({ method, url, headers: { authorization: "Bearer fixture.other.token" } })).statusCode, 403);
   }
   assert.equal(calls.length, 0);
   assert.equal((await request("GET",base)).json()[0].stats, null);
+  const evidence = base + "/" + shop.id + "/products/";
+  const archivedEvidence = await request("GET", evidence + "123");
+  assert.equal(archivedEvidence.statusCode, 200);
+  assert.deepEqual(archivedEvidence.json(), {
+    sku: "123", name: "Full Ozon title", offerId: "Hayati 1.17", imageUrl: "https://cdn.example/primary.jpg",
+    productStatus: "Archived", statusDescription: null, isArchived: true,
+    attributes: { brands: ["Listing brand"], volumesMl: ["10"] },
+  });
+  const partial = await request("GET", evidence + "456");
+  assert.equal(partial.statusCode, 200);
+  assert.equal(partial.json().isArchived, false);
+  assert.equal(partial.json().attributes, null);
+  assert.equal((await request("GET", evidence + "999")).statusCode, 404);
+  assert.equal((await request("GET", evidence + "123")).statusCode, 200);
+  assert.deepEqual(evidenceCalls, ["123", "456", "999", "123"]);
   const matching = base + "/" + shop.id + "/matching";
   const retained = await request("GET", matching + "?status=unmatched");
   assert.equal(retained.statusCode, 200);
-  assert.deepEqual(retained.json().items.map(row => row.sku), ["789"]);
-  const rematched = await request("POST", batch, { records: [{ sku: "789", perfume_id: perfume.id, volume_ml: 10 }] });
-  assert.equal(rematched.json().results[0].status, "registered");
-  assert.equal((await request("GET", matching + "?status=unmatched")).json().total, 0);
-  mapped.length = 0;
+  assert.deepEqual(retained.json().items, []);
+  const archivedRecord = { sku: "789", perfume_id: perfume.id, volume_ml: 10 };
+  assert.equal((await request("POST", batch, { records: [archivedRecord] })).json().results[0].code, "ERP_SKU_SCOPE");
   assert.equal((await request("POST","/erp/marketplaces/sync",{})).statusCode, 202);
   await new Promise(resolve => setImmediate(resolve));
   const matches = await request("GET",base+"/"+shop.id+"/matching?pageSize=1&status=unmatched");
   assert.equal(matches.statusCode, 200);
   assert.equal(matches.json().items.length, 1);
   assert.equal(matches.json().items[0].suggestion.volumeMl, 10);
-  assert.equal(matches.json().total, 2);
+  assert.equal(matches.json().total, 1);
+  assert.equal(matches.json().stats.total, 1);
+  const enriched = (await request("GET", matching + "?includeAttributes=true")).json();
+  assert.deepEqual(enriched.items[0].attributes, { brands: ["Listing brand"], volumesMl: ["10"] });
+  const removed = (await request("GET", matching + "?sale=removed")).json();
+  assert.deepEqual(removed.items.map(item => item.sku), ["456"]);
+  const ignorePath = base + "/" + shop.id + "/ignored/123";
+  assert.equal((await request("PUT", ignorePath, { ignored: true })).statusCode, 200);
+  assert.equal((await request("GET", matching + "?status=unmatched")).json().total, 0);
+  assert.equal((await request("GET", matching + "?status=ignored")).json().stats.ignored, 1);
+  assert.equal((await request("POST", batch, { records: [{ sku: "123", perfume_id: perfume.id, volume_ml: 10 }] })).json().results[0].code, "ERP_SKU_IGNORED");
+  await request("POST", "/erp/marketplaces/sync", { shopId: shop.id });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual((await request("GET", matching + "?status=ignored")).json().items.map(item => item.sku), ["123"]);
+  assert.equal((await request("PUT", ignorePath, { ignored: false })).statusCode, 200);
+  ignoreTableAvailable = false;
+  assert.equal((await request("GET", matching)).json().ignoreAvailable, false);
+  ignoreTableAvailable = true;
+  assert.deepEqual((await request("GET", matching + "/123/attributes")).json(), {
+    brands: ["Listing brand"], volumesMl: ["10"],
+  });
+  assert.equal((await request("GET", matching + "/789/attributes")).statusCode, 404);
+  assert.equal((await request("POST", batch, { records: [archivedRecord] })).json().results[0].code, "ERP_SKU_SCOPE");
+  assert.equal(detached.length, 1);
   const records = [{ sku: "123", perfume_id: perfume.id, volume_ml: 10 }];
   assert.equal((await request("POST",batch,{records})).json().results[0].status, "registered");
   assert.equal((await request("POST",batch,{records})).json().results[0].status, "alreadyRegistered");

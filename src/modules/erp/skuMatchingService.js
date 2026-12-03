@@ -7,7 +7,7 @@ function marketplaceId(value) {
   return typeof value === "string" && /^[1-9][0-9]*$/.test(value) ? value : null;
 }
 
-export async function fetchVisibleProducts(client, wait = sleep) {
+export async function fetchNonArchivedProducts(client, wait = sleep) {
   async function post(path, payload) {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -20,30 +20,36 @@ export async function fetchVisibleProducts(client, wait = sleep) {
       }
     }
   }
-  const listings = new Map();
-  const cursors = new Set();
-  let cursor = "";
-  let total;
-  for (;;) {
-    const { result } = await post("/v3/product/list", { filter: { visibility: "VISIBLE" }, last_id: cursor, limit: PAGE_SIZE });
-    if (!Array.isArray(result?.items) || !Number.isSafeInteger(result.total) || result.total < 0 ||
-        (total !== undefined && total !== result.total)) {
-      throw new Error("Marketplace returned an incomplete or changing product list. Refresh again.");
+  async function readListings(visibility) {
+    const listings = new Map();
+    const cursors = new Set();
+    let cursor = "";
+    let total;
+    for (;;) {
+      const { result } = await post("/v3/product/list", { filter: { visibility }, last_id: cursor, limit: PAGE_SIZE });
+      if (!Array.isArray(result?.items) || !Number.isSafeInteger(result.total) || result.total < 0 ||
+          (total !== undefined && total !== result.total)) {
+        throw new Error("Marketplace returned an incomplete or changing product list. Refresh again.");
+      }
+      total = result.total;
+      for (const row of result.items) {
+        const id = marketplaceId(row.product_id);
+        if (!id || listings.has(id)) throw new Error("Marketplace pagination returned invalid or repeated products.");
+        listings.set(id, row);
+      }
+      if (listings.size === total) break;
+      const next = result.last_id;
+      if (!result.items.length || listings.size > total || typeof next !== "string" || !next || cursors.has(next)) {
+        throw new Error("Marketplace pagination ended before the reported total.");
+      }
+      cursors.add(next);
+      cursor = next;
     }
-    total = result.total;
-    for (const row of result.items) {
-      const id = marketplaceId(row.product_id);
-      if (!id || listings.has(id)) throw new Error("Marketplace pagination returned invalid or repeated products.");
-      listings.set(id, row);
-    }
-    if (listings.size === total) break;
-    const next = result.last_id;
-    if (!result.items.length || listings.size > total || typeof next !== "string" || !next || cursors.has(next)) {
-      throw new Error("Marketplace pagination ended before the reported total.");
-    }
-    cursors.add(next);
-    cursor = next;
+    return listings;
   }
+
+  const listings = await readListings("ALL");
+  const removed = await readListings("REMOVED_FROM_SALE");
 
   const products = new Map();
   const ids = [...listings.keys()];
@@ -55,9 +61,11 @@ export async function fetchVisibleProducts(client, wait = sleep) {
     for (const id of batch) {
       const listing = listings.get(id);
       const info = byId.get(id);
-      if (!info || typeof info.name !== "string" || !info.name.trim()) throw new Error("Marketplace product details are incomplete.");
-      // Match the legacy visible-list primary SKU scope. Product info provides
-      // metadata and the primary SKU only when the listing omits it.
+      if (typeof info?.is_archived !== "boolean") {
+        throw new Error("Marketplace archive status is incomplete. Refresh again.");
+      }
+      if (info.is_archived || info.is_autoarchived === true) continue;
+      // Use the marketplace primary SKU, falling back to product info when absent.
       const source = listing.sku == null || listing.sku === 0 || listing.sku === "0" ? info.sku : listing.sku;
       const sku = marketplaceId(source);
       if (!sku) throw new Error("Marketplace returned a missing or unsafe primary SKU.");
@@ -65,10 +73,11 @@ export async function fetchVisibleProducts(client, wait = sleep) {
         products.get(sku).catalogCollision = true;
         continue;
       }
-      const image = Array.isArray(info.primary_image) ? info.primary_image[0] : info.primary_image;
       products.set(sku, {
-        sku, name: info.name.trim(), offerId: [info.offer_id, listing.offer_id].find(value => typeof value === "string" && value) ?? null,
-        imageUrl: [image, info.images?.[0]].find(value => typeof value === "string" && /^https:\/\//i.test(value)) ?? null,
+        ...productMetadata(info),
+        sku, productId: id, name: marketplaceText(info.name) ?? "Product title unavailable",
+        offerId: marketplaceText(info.offer_id) ?? marketplaceText(listing.offer_id),
+        removedFromSale: removed.has(id),
         catalogCollision: false,
       });
     }
@@ -76,12 +85,68 @@ export async function fetchVisibleProducts(client, wait = sleep) {
   return [...products.values()];
 }
 
+const marketplaceText = value => typeof value === "string" ? value.trim() || null : null;
+
+const httpsImage = value => typeof value === "string" && /^https:\/\//i.test(value) ? value : null;
+const primaryImage = info => httpsImage(Array.isArray(info.primary_image) ? info.primary_image[0] : info.primary_image);
+
+function productMetadata(info) {
+  return {
+    name: marketplaceText(info.name),
+    offerId: marketplaceText(info.offer_id),
+    imageUrl: primaryImage(info),
+    productStatus: marketplaceText(info.statuses?.status_name) ?? marketplaceText(info.statuses?.status),
+    statusDescription: marketplaceText(info.statuses?.status_description),
+    isArchived: info.is_autoarchived === true ? true : typeof info.is_archived === "boolean" ? info.is_archived : null,
+  };
+}
+
+export async function fetchSkuProductEvidence(client, sku) {
+  if (!marketplaceId(sku)) return null;
+  const { items } = await client.post("/v3/product/info/list", { sku: [sku] },
+    { signal: AbortSignal.timeout(5000), redirect: "error" });
+  if (!Array.isArray(items)) throw new Error("Marketplace product details are unavailable.");
+  const matches = items.filter(item => marketplaceId(item.sku) === sku
+    || item.sources?.some(source => marketplaceId(source.sku) === sku));
+  if (matches.length !== 1) return null;
+  const product = matches[0];
+  const productId = marketplaceId(product.id);
+  const attributes = productId
+    ? await fetchProductAttributes(client, productId, AbortSignal.timeout(5000)).catch(() => null)
+    : null;
+  return { ...productMetadata(product), sku, attributes };
+}
+
+// Ozon's perfume category defines 85 as Brand and 8163 as Volume (ml).
+const brandAttribute = 85;
+const volumeAttribute = 8163;
+
+export async function fetchProductAttributesBatch(client, productIds, signal = AbortSignal.timeout(10000)) {
+  const { result } = await client.post("/v4/product/info/attributes", {
+    filter: { product_id: productIds, visibility: "ALL" }, limit: productIds.length,
+  }, { signal, redirect: "error" });
+  if (!Array.isArray(result)) throw new Error("Marketplace attributes are unavailable.");
+  return new Map(result.map(item => {
+    const values = attributeId => [...new Set((item.attributes?.find(row => row.id === attributeId)?.values ?? [])
+      .map(row => marketplaceText(row.value)).filter(Boolean))];
+    return [marketplaceId(item.id), { brands: values(brandAttribute), volumesMl: values(volumeAttribute) }];
+  }));
+}
+
+export async function fetchProductAttributes(client, productId, signal) {
+  const items = await fetchProductAttributesBatch(client, [productId], signal);
+  return items.get(productId) ?? { brands: [], volumesMl: [] };
+}
+
+export const ignoreTable = "erp_ignored_marketplace_skus";
+
 async function readPages(db, table, projection, activePerfumesOnly = false) {
   const rows = [];
   for (let start = 0; ; start += PAGE_SIZE) {
     const query = db.from(table).select(projection).order("id");
     const { data, error } = await (activePerfumesOnly ? query.eq("is_archived", false) : query)
       .range(start, start + PAGE_SIZE - 1);
+    if (table === ignoreTable && ["42P01", "PGRST205"].includes(error?.code)) return null;
     if (error || !Array.isArray(data)) throw new Error("Internal catalog data is unavailable.");
     rows.push(...data);
     if (data.length < PAGE_SIZE) return rows;
@@ -110,7 +175,7 @@ export function suggestMatch(productName, perfumes) {
   return { perfumeId: best?.id ?? null, perfumeName: best?.name ?? null, brandName: best?.brand?.name ?? null, volumeMl, extractedVolume };
 }
 
-export function compareProducts(shopId, products, mappings, perfumes, detached = []) {
+export function compareProducts(shopId, products, mappings, perfumes, detached = [], ignored = []) {
   const bySku = new Map(mappings.map(row => [row.sku, row]));
   const groups = new Map();
   for (const mapping of mappings.filter(eligible)) {
@@ -118,10 +183,8 @@ export function compareProducts(shopId, products, mappings, perfumes, detached =
     groups.set(key, (groups.get(key) ?? 0) + 1);
   }
   const reserved = new Map(detached.map(row => [row.sku, row]));
-  const visible = new Set(products.map(row => row.sku));
-  const retained = detached.filter(row => row.shop_id === shopId && !visible.has(row.sku))
-    .map(row => ({ sku: row.sku, name: row.sku, imageUrl: null, offerId: null }));
-  const rows = [...products, ...retained].map(product => {
+  const ignoredSkus = new Set((ignored ?? []).filter(row => row.shop_id === shopId).map(row => row.sku));
+  const rows = products.map(product => {
     const found = bySku.get(product.sku);
     const reservation = reserved.get(product.sku);
     let status = "unmatched";
@@ -130,28 +193,38 @@ export function compareProducts(shopId, products, mappings, perfumes, detached =
     else if (found?.is_archived) status = "archived";
     else if (found && !found.is_active) status = "inactive";
     else if (found) status = groups.get(groupKey(found)) > 1 ? "ambiguous" : "matched";
-    return { ...product, status, suggestion: status === "unmatched" ? suggestMatch(product.name, perfumes) : null };
+    const mapping = found ? {
+      perfumeId: found.perfume_id, perfumeName: found.perfume_variants?.perfumes?.name ?? null,
+      shopName: found.shops?.name ?? null, volumeMl: found.volume_ml,
+    } : null;
+    return { ...product, status, mapping, ignored: ignoredSkus.has(product.sku),
+      suggestion: status === "unmatched" ? suggestMatch(product.name, perfumes) : null };
   });
-  const matched = rows.filter(row => row.status === "matched").length;
-  const unmatched = rows.filter(row => row.status === "unmatched").length;
+  const eligibleRows = rows.filter(row => !row.ignored && !row.removedFromSale);
+  const matched = eligibleRows.filter(row => row.status === "matched").length;
+  const unmatched = eligibleRows.filter(row => row.status === "unmatched").length;
   return {
     rows,
-    stats: { total: rows.length, matched, unmatched, conflicts: rows.length - matched - unmatched,
-      completion: rows.length ? Math.round(matched / rows.length * 10000) / 100 : 0 },
+    stats: { total: eligibleRows.length, matched, unmatched, conflicts: eligibleRows.length - matched - unmatched,
+      ignored: rows.filter(row => row.ignored).length,
+      completion: eligibleRows.length ? Math.round(matched / eligibleRows.length * 10000) / 100 : 0 },
   };
 }
 
 export function readComparisonCatalog(db) {
   return Promise.all([
-    readPages(db, "shop_products", "id,sku,shop_id,perfume_id:perfume_id::text,volume_ml,is_active,is_archived"),
+    readPages(db, "shop_products", "id,sku,shop_id,perfume_id:perfume_id::text,volume_ml,is_active,is_archived,shops(name),perfume_variants(perfumes(name))"),
     readPages(db, "perfumes", "id:id::text,name,brand:brands(name),variants:perfume_variants(volume_ml)", true),
     readDetachedSkus(db),
+    readIgnoredSkus(db),
   ]);
 }
 
 export async function readComparison(db, shopId, products) {
-  const [mappings, perfumes, detached] = await readComparisonCatalog(db);
-  return compareProducts(shopId, products, mappings, perfumes, detached);
+  const catalog = await readComparisonCatalog(db);
+  return { ...compareProducts(shopId, products, ...catalog), ignoreAvailable: catalog[3] !== null };
 }
 
 export const readDetachedSkus = db => readPages(db, "erp_unmatched_skus", "id,sku,shop_id");
+
+export const readIgnoredSkus = db => readPages(db, ignoreTable, "id,shop_id,sku");
