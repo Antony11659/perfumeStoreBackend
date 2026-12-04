@@ -7,7 +7,7 @@ const projection = `
     )
   ),
   deliveries:website_order_deliveries(
-    provider,delivery_type,status,delivery_point_name,delivery_point_address,estimated_delivery_days
+    provider,delivery_type,status,creation_state,delivery_point_name,delivery_point_address,estimated_delivery_days
   )
 `;
 
@@ -47,6 +47,7 @@ function customerOrder(row) {
       provider: delivery.provider,
       type: delivery.delivery_type,
       status: delivery.status,
+      shipmentRegistered: delivery.provider === "ozon" && delivery.creation_state === "created",
       pickupPointName: delivery.delivery_point_name,
       pickupPointAddress: delivery.delivery_point_address,
       estimatedDeliveryDays: delivery.estimated_delivery_days,

@@ -40,6 +40,7 @@ const order = object({
       provider: text,
       type: text,
       status: text,
+      shipmentRegistered: { type: "boolean", description: "True when successful Ozon shipment registration is recorded. This is not a live delivery status." },
       pickupPointName: text,
       pickupPointAddress: text,
       estimatedDeliveryDays: { type: ["integer", "null"] },

@@ -36,6 +36,7 @@ async function fixture(t) {
     }],
     deliveries: [{
       provider: "ozon", delivery_type: "pickup", status: "created",
+      creation_state: id === 10 ? "created" : "unknown",
       delivery_point_name: "Pickup", delivery_point_address: "Pickup address",
       estimated_delivery_days: 3, delivery_cost: 21, insurance_cost: 4, creation_body: "PRIVATE_DELIVERY_BODY",
     }],
@@ -116,12 +117,14 @@ test("lists only owned orders, newest first, with bounded pagination and histori
   }]);
   assert.deepEqual(orders[0].deliveries, [{
     provider: "ozon", type: "pickup", status: "created",
+    shipmentRegistered: true,
     pickupPointName: "Pickup", pickupPointAddress: "Pickup address", estimatedDeliveryDays: 3,
   }]);
   assert.equal(orders[1].items[0].name, null);
   assert.deepEqual(orders[1].deliveries, []);
   const next = (await get("?page=2&pageSize=2")).json();
   assert.deepEqual(next.orders.map((order) => order.id), [11]);
+  assert.equal(next.orders[0].deliveries[0].shipmentRegistered, false);
   assert.equal(next.hasMore, false);
   assert.deepEqual((await get("?page=3&pageSize=2")).json(), { orders: [], page: 3, pageSize: 2, hasMore: false });
   assert.equal((await get()).json().pageSize, 20);
@@ -136,6 +139,7 @@ test("looks up details by validated session owner and makes guest, foreign and m
   const own = await get("/10");
   assert.equal(own.statusCode, 200, own.body);
   assert.equal(own.json().order.id, 10);
+  assert.equal(own.json().order.deliveries[0].shipmentRegistered, true);
   for (const id of [12, 13, 999]) {
     const inaccessible = await get("/" + id);
     assert.equal(inaccessible.statusCode, 404);
