@@ -1,12 +1,14 @@
 import {
   createOzonShopsSession,
   getPackagingPage,
+  loadOzonSessionSkuMappings,
   preparePackagingOrders,
   prepareStickingLabels,
   prepareStickingPlan,
 } from "./ozonService.js";
 
 import {
+  beginOzonSessionWrite,
   saveOzonSession,
   getOzonSession,
 } from "./ozonSessions.js";
@@ -26,9 +28,14 @@ export default async function ozonRoutes(fastify) {
     schema: createOzonSessionSchema,
   }, async (request, reply) => {
     try {
+      const write = await beginOzonSessionWrite();
       const session = await createOzonShopsSession();
+      const productsBySku = await loadOzonSessionSkuMappings(session);
+      const savedSession = await saveOzonSession(write, session, productsBySku);
 
-      const savedSession = await saveOzonSession(session);
+      if (!savedSession) {
+        return reply.code(409).send({ error: "Ozon session changed or the production date rolled over" });
+      }
 
       return reply.code(201).send(savedSession);
 

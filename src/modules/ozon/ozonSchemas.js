@@ -292,6 +292,11 @@ const errorSchema = {
         ...ozonSessionSchema,
       },
   
+      409: {
+        ...errorSchema,
+        description: "The session version or production date changed before saving",
+      },
+
       500: {
         ...errorSchema,
         description: "Failed to create Ozon session",

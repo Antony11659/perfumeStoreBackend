@@ -124,7 +124,7 @@ export const createOzonShopsSession = async () => {
   };
   
   
-  export const preparePackagingOrders = async (session) => {
+  export const loadOzonSessionSkuMappings = async (session) => {
     const skus = [...new Set(session.shops.flatMap((shop) => {
       return shop.orders.flatMap((order) => {
         return order.products.map((product) => String(product.sku));
@@ -167,12 +167,18 @@ export const createOzonShopsSession = async () => {
 
       for (const product of data) {
         productsBySku.set(String(product.sku), {
+          perfumeId: product.perfume_id,
           name: perfumeNamesById.get(product.perfume_id),
           volume: product.volume_ml,
         });
       }
     }
 
+    return productsBySku;
+  };
+
+  export const preparePackagingOrders = async (session) => {
+    const productsBySku = await loadOzonSessionSkuMappings(session);
     const orders = session.shops.flatMap((shop) => {
       return shop.orders.map((order) => {
         const ii = order.scanit;
