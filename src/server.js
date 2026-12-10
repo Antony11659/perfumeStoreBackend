@@ -25,6 +25,7 @@ import { createWebsiteAuthService, readWebsiteAuthConfig } from "./modules/websi
 import websiteDeliveryRoutes from "./modules/website/websiteDeliveryRoutes.js";
 import websiteDeliveryCreationRoutes from "./modules/website/websiteDeliveryCreationRoutes.js";
 import websiteDeliveryWorker from "./modules/website/websiteDeliveryWorker.js";
+import websiteTelegramWorker from "./modules/website/websiteTelegramWorker.js";
 import websitePaymentRoutes from "./modules/website/websitePaymentRoutes.js";
 import ozonSellerOAuthRoutes from "./modules/delivery/ozonSeller/ozonSellerOAuthRoutes.js";
 
@@ -142,6 +143,7 @@ fastify.register(
 
 fastify.register(websiteDeliveryCreationRoutes);
 fastify.register(websiteDeliveryWorker);
+fastify.register(websiteTelegramWorker, { db: supabase });
 
 // await fastify.register(ozonDeliveryRoutes, {
 //   prefix: "/delivery/ozon",
