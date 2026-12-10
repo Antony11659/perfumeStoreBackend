@@ -7,7 +7,9 @@ function marketplaceId(value) {
   return typeof value === "string" && /^[1-9][0-9]*$/.test(value) ? value : null;
 }
 
-export async function fetchNonArchivedProducts(client, wait = sleep) {
+const missingSku = value => value == null || value === 0 || value === "0";
+
+export async function fetchNonArchivedProducts(client, wait = sleep, shopCode) {
   async function post(path, payload) {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -66,9 +68,17 @@ export async function fetchNonArchivedProducts(client, wait = sleep) {
       }
       if (info.is_archived || info.is_autoarchived === true) continue;
       // Use the marketplace primary SKU, falling back to product info when absent.
-      const source = listing.sku == null || listing.sku === 0 || listing.sku === "0" ? info.sku : listing.sku;
+      const source = missingSku(listing.sku) ? info.sku : listing.sku;
       const sku = marketplaceId(source);
-      if (!sku) throw new Error("Marketplace returned a missing or unsafe primary SKU.");
+      const offerId = marketplaceText(info.offer_id) ?? marketplaceText(listing.offer_id);
+      if (!sku) {
+        if (info.statuses?.is_created === false && missingSku(listing.sku) && missingSku(info.sku)
+          && Array.isArray(info.sources) && info.sources.length === 0) {
+          console.warn("Skipping uncreated Ozon product without a SKU", { shopCode, productId: id, offerId });
+          continue;
+        }
+        throw new Error("Marketplace returned a missing or unsafe primary SKU.");
+      }
       if (products.has(sku)) {
         products.get(sku).catalogCollision = true;
         continue;
@@ -76,7 +86,7 @@ export async function fetchNonArchivedProducts(client, wait = sleep) {
       products.set(sku, {
         ...productMetadata(info),
         sku, productId: id, name: marketplaceText(info.name) ?? "Product title unavailable",
-        offerId: marketplaceText(info.offer_id) ?? marketplaceText(listing.offer_id),
+        offerId,
         removedFromSale: removed.has(id),
         catalogCollision: false,
       });

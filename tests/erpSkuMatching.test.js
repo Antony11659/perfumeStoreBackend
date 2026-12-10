@@ -61,6 +61,59 @@ test("paginates small pages, retrieves metadata and retries a bounded rate limit
   await assert.rejects(fetchNonArchivedProducts({ post: async () => ({ result: { total: 3, items: [], last_id: "" } }) }), /ended before/);
 });
 
+function skuValidationFixture(listingSku, info) {
+  return { post: async (path, body) => {
+    if (path === "/v3/product/list") {
+      const items = body.filter.visibility === "ALL"
+        ? [{ product_id: 1, sku: listingSku, offer_id: "Pending offer" }, { product_id: 2, sku: "456" }]
+        : [];
+      return { result: { items, total: items.length, last_id: "" } };
+    }
+    assert.equal(path, "/v3/product/info/list");
+    return { items: [
+      { id: 1, is_archived: false, sku: 0, statuses: { is_created: false }, sources: [], ...info },
+      { id: 2, is_archived: false },
+    ] };
+  } };
+}
+
+test("skips and logs uncreated products with no SKU and includes them on refresh once assigned", async t => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const missing = [null, undefined, 0, "0"];
+  for (const listingSku of missing) {
+    for (const infoSku of missing) {
+      const products = await fetchNonArchivedProducts(skuValidationFixture(listingSku, { sku: infoSku }), undefined, shop.code);
+      assert.deepEqual(products.map(row => row.sku), ["456"]);
+    }
+  }
+  assert.equal(warn.mock.callCount(), 16);
+  for (const call of warn.mock.calls) {
+    assert.deepEqual(call.arguments[1], { shopCode: shop.code, productId: "1", offerId: "Pending offer" });
+  }
+  const refreshed = await fetchNonArchivedProducts(skuValidationFixture(0, { sku: "123" }), undefined, shop.code);
+  assert.deepEqual(refreshed.map(row => row.sku), ["123", "456"]);
+  assert.equal(warn.mock.callCount(), 16);
+});
+
+test("rejects unexpected invalid primary SKUs", async t => {
+  const warn = t.mock.method(console, "warn", () => {});
+  for (const [label, listingSku, info] of [
+    ["created product", 0, { statuses: { is_created: true } }],
+    ["unknown creation status", 0, { statuses: {} }],
+    ["missing sources", 0, { sources: undefined }],
+    ["null sources", 0, { sources: null }],
+    ["non-array sources", 0, { sources: {} }],
+    ["populated sources", 0, { sources: [{ sku: 123 }] }],
+    ["malformed listing SKU", "", { sku: "123" }],
+    ["malformed info SKU", 0, { sku: "00" }],
+    ["unsafe numeric SKU", Number.MAX_SAFE_INTEGER + 1, {}],
+  ]) {
+    await assert.rejects(fetchNonArchivedProducts(skuValidationFixture(listingSku, info), undefined, shop.code),
+      { message: "Marketplace returned a missing or unsafe primary SKU." }, label);
+  }
+  assert.equal(warn.mock.callCount(), 0);
+});
+
 test("distinguishes conflicts and requires a unique name and a compatible volume for complete suggestions", () => {
   const mappings = [
     ["a", shop.id, true, false, 3], ["b", other, true, false, 10],
@@ -81,6 +134,7 @@ test("distinguishes conflicts and requires a unique name and a compatible volume
 test("staff protects all routes and batch replay does not overwrite changed or cross-shop rows", async (t) => {
   const app = Fastify();
   t.after(() => app.close());
+  const warn = t.mock.method(console, "warn", () => {});
   const mapped = [];
   const detached = [{ id: mappingId, sku: "789", shop_id: shop.id }];
   let archived = false;
@@ -138,7 +192,19 @@ test("staff protects all routes and batch replay does not overwrite changed or c
     await router.register(erpMatchingRoutes, { db, ozonFactory: code => ({
       post: async (path, body) => {
         assert.equal(code, shop.code);
-        if (!body.sku) return options.post(path, body);
+        if (!body.sku) {
+          const response = await options.post(path, body);
+          if (body.filter?.visibility === "ALL") {
+            response.result.total++;
+            if (body.last_id) response.result.items.push({ product_id: 4, sku: 0 });
+          }
+          if (body.product_id?.includes("4")) {
+            Object.assign(response.items.find(item => item.id === "4"), {
+              offer_id: "Pending offer", sku: 0, sources: [], statuses: { is_created: false },
+            });
+          }
+          return response;
+        }
         evidenceCalls.push(body.sku[0]);
         return { items: body.sku[0] === "123" ? [{
           id: "1", sku: "123", name: "Full Ozon title", offer_id: "Hayati 1.17", is_archived: true,
@@ -220,6 +286,17 @@ test("staff protects all routes and batch replay does not overwrite changed or c
   assert.equal((await request("PATCH",skuPath+"/"+mappingId,{expected_updated_at:stamp,is_archived:true})).json().code,"ERP_SKU_STALE");
   assert.equal((await request("DELETE",skuPath+"/"+mappingId)).json().code,"ERP_SKU_DEPENDENCY");
   assert.equal(mapped.length, 1);
+  const previousMappings = structuredClone(mapped);
+  const previousDetached = structuredClone(detached);
+  const previousCallCount = calls.length;
+  assert.equal((await request("POST", "/erp/marketplaces/sync", { shopId: shop.id })).statusCode, 202);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await request("GET", base)).json()[0].state, "ready");
+  assert.equal((await request("GET", matching)).json().items.find(item => item.sku === "123").status, "matched");
+  assert.deepEqual(mapped, previousMappings);
+  assert.deepEqual(detached, previousDetached);
+  assert.equal(calls.length, previousCallCount);
+  assert.deepEqual(warn.mock.calls.at(-1).arguments[1], { shopCode: shop.code, productId: "4", offerId: "Pending offer" });
   archived = true;
   const afterArchive = (await request("GET", base + "/" + shop.id + "/matching")).json();
   assert.equal(afterArchive.items.find(item => item.sku === "123").status, "matched");

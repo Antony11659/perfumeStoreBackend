@@ -68,7 +68,7 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
       try {
         let client;
         try { client = ozonFactory(shop.code); } catch { throw new Error("Marketplace credentials are unavailable for this shop."); }
-        const products = await fetchNonArchivedProducts(client);
+        const products = await fetchNonArchivedProducts(client, undefined, shop.code);
         const comparison = await readComparison(db, shop.id, products);
         Object.assign(entry, { state: "ready", lastSync: new Date().toISOString(), products, comparison, client });
       } catch (error) {
