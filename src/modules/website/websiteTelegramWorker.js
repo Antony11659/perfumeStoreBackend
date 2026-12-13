@@ -82,7 +82,7 @@ export async function processWebsiteTelegramNotification(db, log, config, fetchT
   const job = jobs[0];
   const editing = job.message_id !== null;
   const { data: order, error: orderError } = await db.from("website_orders")
-    .select("total,promo_code,city,items:website_order_items(quantity,variant:perfume_variants(volume_ml,perfume:perfumes(name,brand:brands(name)))")
+    .select("total,promo_code,city,items:website_order_items(quantity,variant:perfume_variants(volume_ml,perfume:perfumes(name,brand:brands(name))))")
     .eq("id", job.order_id).eq("status", "paid").eq("payment_state", "confirmed")
     .order("variant_id", { referencedTable: "items" })
     .maybeSingle().abortSignal(AbortSignal.timeout(requestTimeoutMs));

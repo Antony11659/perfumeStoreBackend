@@ -18,13 +18,17 @@ const order = {
 async function run(job, respond) {
   const writes = [];
   const requests = [];
+  let orderSelect;
   const db = {
     rpc() {
       return { abortSignal: async () => ({ data: [{ order_id: "29", attempts: 1, ...job }] }) };
     },
     from(table) {
       return {
-        select() { return this; },
+        select(columns) {
+          if (table === "website_orders") orderSelect = columns;
+          return this;
+        },
         eq() { return this; },
         order() { return this; },
         maybeSingle() { return this; },
@@ -44,10 +48,18 @@ async function run(job, respond) {
       return respond();
     });
   assert.equal(requests.length, 1);
-  return { writes, request: requests[0] };
+  return { writes, request: requests[0], orderSelect };
 }
 
 const pending = { message_id: null, chat_id: null, posting_number: null };
+
+test("selects the complete nested order items, variants, perfumes and brands", async () => {
+  const { orderSelect } = await run(pending, () => Response.json({
+    ok: true, result: { message_id: 72 },
+  }));
+  assert.equal(orderSelect, "total,promo_code,city,items:website_order_items(" +
+    "quantity,variant:perfume_variants(volume_ml,perfume:perfumes(name,brand:brands(name))))");
+});
 
 test("sends a paid order before shipment and saves the message ID", async () => {
   const { writes, request } = await run(pending, () => Response.json({
