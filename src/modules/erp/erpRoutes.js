@@ -1,3 +1,4 @@
+import websiteOrders from "./erpWebsiteOrders.js";
 import erpPerfumeArchiveRoutes from "./erpPerfumeArchiveRoutes.js";
 import erpPerfumeDeleteRoutes from "./erpPerfumeDeleteRoutes.js";
 import erpSkuRoutes from "./erpSkuRoutes.js";
@@ -24,6 +25,7 @@ export default async function erpRoutes(fastify, { getUser, db, imageStudioRunne
   fastify.addHook("onRequest", requireErpStaff(getUser));
 
   if (db) {
+    fastify.register(websiteOrders, { db });
     fastify.register(erpCatalogRoutes, { db });
     if (imageStudioRunner) fastify.register(erpImageStudioRoutes, { db, runner: imageStudioRunner, publisher: imagePublisher });
     fastify.register(erpCatalogWriteRoutes, { db });
