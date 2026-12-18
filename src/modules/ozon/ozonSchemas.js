@@ -294,7 +294,7 @@ const errorSchema = {
   
       409: {
         ...errorSchema,
-        description: "The session version or production date changed before saving",
+        description: "No postings available, or the active session or production date changed before saving",
       },
 
       500: {

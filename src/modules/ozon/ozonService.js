@@ -1,6 +1,20 @@
 import { createOzonClient } from "./ozonClient.js";
 import { supabase } from "../../lib/supabase.js";
 
+const expectedShops = ["raspiv", "motive", "laDeParfum", "dubaiOil"];
+const pageSize = 100;
+// Local safety limits, independent of Ozon's per-page limit.
+const maxPagesPerShop = 1000;
+
+const validPosting = (posting) =>
+  typeof posting?.posting_number === "string" && posting.posting_number.trim() !== "" &&
+  typeof posting.status === "string" && typeof posting.order_number === "string" &&
+  ["number", "string"].includes(typeof posting.order_id) && /^\d+$/.test(posting.order_id) &&
+  Array.isArray(posting.products) && posting.products.length > 0 &&
+  posting.products.every(product =>
+    ["string", "number"].includes(typeof product?.sku) && String(product.sku).trim() !== "" &&
+    Number.isSafeInteger(product.quantity) && product.quantity > 0
+  );
 
 export const getShopOrders = async (shopName) => {
   const ozonClient = createOzonClient(shopName);
@@ -11,10 +25,13 @@ export const getShopOrders = async (shopName) => {
   since.setDate(since.getDate() - 10);
 
   const orders = [];
+  const seenCursors = new Set();
+  const seenPostings = new Set();
+  const signal = AbortSignal.timeout(60000);
 
   let cursor = "";
 
-  while (true) {
+  for (let page = 0; page < maxPagesPerShop; page++) {
     const data = await ozonClient.post(
       "/v4/posting/fbs/list",
       {
@@ -24,31 +41,40 @@ export const getShopOrders = async (shopName) => {
           statuses: ["awaiting_deliver"],
         },
 
-        limit: 100,
+        limit: pageSize,
         cursor,
 
         with: {
           barcodes: true,
         },
-      }
+      },
+      { signal }
     );
 
-    if (!Array.isArray(data?.postings)) {
+    if (typeof data?.has_next !== "boolean" || !Array.isArray(data.postings) ||
+        data.postings.length > pageSize || !data.postings.every(validPosting)) {
       throw new Error(
         `Unexpected Ozon response for shop: ${shopName}`
       );
     }
 
-    orders.push(...data.postings);
-
-    if (!data.has_next) {
-      break;
+    for (const order of data.postings) {
+      if (seenPostings.has(order.posting_number)) {
+        throw new Error(`Duplicate Ozon posting for shop: ${shopName}`);
+      }
+      seenPostings.add(order.posting_number);
+      orders.push(order);
     }
 
+    if (!data.has_next) return orders;
+    if (typeof data.cursor !== "string" || !data.cursor.trim() || seenCursors.has(data.cursor)) {
+      throw new Error(`Invalid Ozon continuation cursor for shop: ${shopName}`);
+    }
+    seenCursors.add(data.cursor);
     cursor = data.cursor;
   }
 
-  return orders;
+  throw new Error(`Ozon page limit exceeded for shop: ${shopName}`);
 };
 
 export const createOzonShopsSession = async () => {
@@ -65,6 +91,9 @@ export const createOzonShopsSession = async () => {
     }
 
     const shops = data.map((shop) => shop.code);
+    if (shops.length !== expectedShops.length || !expectedShops.every(code => shops.includes(code))) {
+      throw new Error("Expected exactly one active Ozon shop for each configured code");
+    }
   
     const shopsOrders = await Promise.all(
       shops.map(async (shop) => {
@@ -193,7 +222,7 @@ export const createOzonShopsSession = async () => {
       // Stable sort keeps API order on ties. Sticking uses the original sequence.
       const shopOrders = sortForPackaging ? [...shop.orders].sort(comparePackagingOrders) : shop.orders;
       return shopOrders.map((order) => {
-        const ii = order.scanit;
+        const ii = typeof order.scanit === "string" && order.scanit.trim() ? order.scanit : "";
         const orderNumber = order.posting_number;
   
         return {

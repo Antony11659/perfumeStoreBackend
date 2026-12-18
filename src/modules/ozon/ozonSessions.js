@@ -10,9 +10,9 @@ export const beginOzonSessionWrite = async () => {
   const parts = Object.fromEntries(productionDate.formatToParts(new Date()).map(({ type, value }) => [type, value]));
   const sessionDate = `${parts.year}-${parts.month}-${parts.day}`;
   const { data, error } = await supabase.from("production_sessions")
-    .select("last_write_id")
+    .select("id")
     .eq("source", "ozon_fbs")
-    .eq("session_date", sessionDate)
+    .eq("status", "active")
     .maybeSingle()
     .abortSignal(AbortSignal.timeout(10000));
 
@@ -21,7 +21,7 @@ export const beginOzonSessionWrite = async () => {
   return {
     p_write_id: randomUUID(),
     p_session_date: sessionDate,
-    p_expected_write_id: data?.last_write_id ?? null,
+    p_expected_session_id: data?.id ?? null,
   };
 };
 
@@ -43,7 +43,7 @@ export const saveOzonSession = async (write, session, productsBySku) => {
   for (let attempt = 0; attempt < 2; attempt++) {
     let result;
     try {
-      result = await supabase.rpc("save_ozon_production_session_v1", args)
+      result = await supabase.rpc("save_ozon_production_session_v2", args)
         .abortSignal(AbortSignal.timeout(10000));
     } catch (error) {
       if (attempt === 0 && (error instanceof TypeError ||

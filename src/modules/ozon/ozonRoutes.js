@@ -30,6 +30,9 @@ export default async function ozonRoutes(fastify) {
     try {
       const write = await beginOzonSessionWrite();
       const session = await createOzonShopsSession();
+      if (!session.shops.some(({ orders }) => orders.length > 0)) {
+        return reply.code(409).send({ error: "No Ozon postings available for a new production session" });
+      }
       const productsBySku = await loadOzonSessionSkuMappings(session);
       const savedSession = await saveOzonSession(write, session, productsBySku);
 
