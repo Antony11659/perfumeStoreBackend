@@ -109,7 +109,7 @@ export default async function ozonRoutes(fastify) {
     try {
       const rawOrders = await getOzonSession();
 
-      const preparedOrders = await preparePackagingOrders(rawOrders);
+      const preparedOrders = await preparePackagingOrders(rawOrders, { sortForPackaging: true });
 
       const {
         startNum,

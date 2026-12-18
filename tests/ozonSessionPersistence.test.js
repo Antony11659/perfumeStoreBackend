@@ -32,7 +32,7 @@ const singleton = {
 };
 const success = (status) => ({ data: { status, session: singleton }, error: null });
 
-async function setup(t, responses, { firstDailyWrite = false } = {}) {
+async function setup(t, responses, { firstDailyWrite = false, session = singleton } = {}) {
   const events = [];
   const calls = [];
   const rows = {
@@ -40,7 +40,7 @@ async function setup(t, responses, { firstDailyWrite = false } = {}) {
     shops: [{ code: "fixture-shop" }],
     shop_products: [{ sku: 170, perfume_id: 8, volume_ml: 50 }],
     perfumes: [{ id: 8, name: "Fixture perfume" }],
-    ozon_session: singleton,
+    ozon_session: session,
   };
 
   globalThis[fixture] = {
@@ -165,4 +165,83 @@ test("the shared SKU lookup preserves mapped and unmapped packaging output", asy
     { sku: "171", name: "unmapped", volume: null, quantity: 2, unknown: true },
   ]);
   assert.deepEqual(events, ["ozon_session", "shop_products", "perfumes"]);
+});
+
+const datedPosting = (id, shipment_date, in_process_at) => ({
+  ...posting, posting_number: `123-${id}-1`, scanit: `ii502920${id}`, shipment_date, in_process_at,
+});
+
+test("Raspiv packaging matches the 20 shipping labels across pages without changing the session", async (t) => {
+  const expected = [
+    "4569", "6109", "6784", "6896", "7121", "7356", "7360", "7614", "7743", "8327",
+    "8642", "8745", "8898", "9315", "9325", "9912", "9913", "0259", "1937", "1021",
+  ];
+  // Original API sequence and UTC processing times, with synthetic posting/product data.
+  const orders = [
+    ["71021", "04:53:43"], ["74569", "07:15:48"], ["76109", "07:58:04"], ["76784", "08:19:18"],
+    ["76896", "08:22:23"], ["77121", "08:29:21"], ["77356", "08:36:08"], ["77360", "08:36:17"],
+    ["77614", "08:43:16"], ["77743", "08:46:50"], ["78327", "09:04:52"], ["78642", "09:15:56"],
+    ["78745", "09:19:06"], ["78898", "09:23:26"], ["79315", "09:30:23"], ["79325", "09:30:34"],
+    ["79912", "09:48:20"], ["79913", "09:48:20"], ["80259", "10:00:04"], ["81937", "10:51:09"],
+  ].map(([id, time]) => datedPosting(id,
+    id === "71021" ? "2026-12-20T10:59:00Z" : "2026-12-19T10:59:00Z", `2026-12-18T${time}Z`));
+  const session = { ...singleton, shops: [{ shop: "raspiv", orders }] };
+  const original = structuredClone(session);
+  const { app } = await setup(t, [], { session });
+  const first = (await app.inject("/ozon/packaging")).json();
+  const second = (await app.inject(`/ozon/packaging?startIndex=${first.nextIndex}`)).json();
+  assert.equal(first.totalOrders, 20);
+  assert.equal(first.nextIndex, 10);
+  assert.equal(second.hasNext, false);
+  const result = [...first.orders, ...second.orders];
+  assert.deepEqual(result.map(o => o.displayedNum), expected);
+  assert.deepEqual(result.map(o => o.ii).sort(), orders.map(o => o.scanit).sort());
+  assert.deepEqual(result.map(o => o.orderNumber).sort(), orders.map(o => o.posting_number).sort());
+  const units = list => list.flatMap(o => o.products).reduce((sum, p) => sum + p.quantity, 0);
+  assert.equal(units(result), 60);
+  assert.equal(units(result), units(orders));
+  const found = (await app.inject("/ozon/packaging?startNum=0259&limit=2")).json();
+  assert.equal(found.startIndex, 17);
+  assert.deepEqual(found.orders.map(o => o.displayedNum), ["0259", "1937"]);
+  assert.deepEqual(session, original);
+});
+
+test("each shop sorts independently, preserving API ties, quantities and posting fallback search", async (t) => {
+  const early = "2026-12-18T10:00:00Z";
+  const late = "2026-12-18T11:00:00Z";
+  const session = { ...singleton, shops: [
+    { shop: "z", orders: [
+      datedPosting("1000", late, late),
+      datedPosting("9000", late, early),
+      datedPosting("2000", late, "2026-12-18T13:00:00+03:00"),
+    ] },
+    { shop: "a", orders: [
+      datedPosting("3000", late, early),
+      { ...datedPosting("0012", early, late), scanit: "",
+        products: [{ sku: 170, quantity: 4 }, { sku: 171, offer_id: "extra", quantity: 3 }] },
+    ] },
+  ] };
+  const { app } = await setup(t, [], { session });
+  const { orders } = (await app.inject("/ozon/packaging")).json();
+  assert.deepEqual(orders.map(o => [o.shop, o.displayedNum]), [
+    ["z", "9000"], ["z", "2000"], ["z", "1000"], ["a", "-0012-1"], ["a", "3000"],
+  ]);
+  const found = (await app.inject("/ozon/packaging?startNum=0012-1&limit=1")).json();
+  assert.equal(found.startIndex, 3);
+  assert.deepEqual(found.orders[0].products.map(p => p.quantity), [4, 3]);
+  assert.equal((await app.inject("/ozon/packaging?startNum=9999")).statusCode, 404);
+});
+
+test("missing and invalid timestamps sort last for each key, with stable ties", async (t) => {
+  const date = "2026-12-19T10:59:00Z";
+  const orders = [
+    datedPosting("5000", undefined, date),
+    datedPosting("4000", date, "invalid"),
+    datedPosting("3000", "invalid", "2026-12-18T00:00:00Z"),
+    datedPosting("2000", date, null),
+    datedPosting("1000", date, date),
+  ];
+  const { app } = await setup(t, [], { session: { ...singleton, shops: [{ shop: "a", orders }] } });
+  const result = (await app.inject("/ozon/packaging")).json();
+  assert.deepEqual(result.orders.map(o => o.displayedNum), ["1000", "4000", "2000", "3000", "5000"]);
 });

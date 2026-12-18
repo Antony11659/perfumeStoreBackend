@@ -177,10 +177,22 @@ export const createOzonShopsSession = async () => {
     return productsBySku;
   };
 
-  export const preparePackagingOrders = async (session) => {
+  const timestampOrLast = (value) => {
+    const time = typeof value === "string" ? Date.parse(value) : NaN;
+    return Number.isFinite(time) ? time : Infinity;
+  };
+
+  const comparePackagingOrders = (a, b) => {
+    return (timestampOrLast(a.shipment_date) - timestampOrLast(b.shipment_date)) ||
+      (timestampOrLast(a.in_process_at) - timestampOrLast(b.in_process_at)) || 0;
+  };
+
+  export const preparePackagingOrders = async (session, { sortForPackaging = false } = {}) => {
     const productsBySku = await loadOzonSessionSkuMappings(session);
     const orders = session.shops.flatMap((shop) => {
-      return shop.orders.map((order) => {
+      // Stable sort keeps API order on ties. Sticking uses the original sequence.
+      const shopOrders = sortForPackaging ? [...shop.orders].sort(comparePackagingOrders) : shop.orders;
+      return shopOrders.map((order) => {
         const ii = order.scanit;
         const orderNumber = order.posting_number;
   
