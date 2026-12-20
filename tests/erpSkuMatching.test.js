@@ -10,7 +10,7 @@ import { compareProducts, fetchNonArchivedProducts, suggestMatch } from "../src/
 
 const shop = { id: "aaaaaaaa-0000-4000-8000-000000000001", name: "Test shop", marketplace: "Ozon", code: "fixture", is_active: true };
 const other = "aaaaaaaa-0000-4000-8000-000000000002";
-const perfume = { id: "9007199254740993", name: "Imagination", brand: { name: "Louis Vuitton" }, variants: [{ volume_ml: 10 }] };
+const perfume = { id: "9007199254740993", name: "Imagination", brand: { id: other, name: "Louis Vuitton" }, variants: [{ id: "77", volume_ml: 10 }] };
 const stamp = "2026-11-24T12:00:00.123456Z";
 const mappingId = "bbbbbbbb-0000-4000-8000-000000000001";
 const staff = { authorization: "Bearer fixture.staff.token" };
@@ -198,6 +198,7 @@ test("staff protects all routes and batch replay does not overwrite changed or c
             response.result.total++;
             if (body.last_id) response.result.items.push({ product_id: 4, sku: 0 });
           }
+          if (body.product_id?.includes("1")) response.items.find(item => item.id === "1").offer_id = "Imagination 10ml";
           if (body.product_id?.includes("4")) {
             Object.assign(response.items.find(item => item.id === "4"), {
               offer_id: "Pending offer", sku: 0, sources: [], statuses: { is_created: false },
@@ -256,6 +257,10 @@ test("staff protects all routes and batch replay does not overwrite changed or c
   assert.equal(matches.json().total, 1);
   assert.equal(matches.json().stats.total, 1);
   const enriched = (await request("GET", matching + "?includeAttributes=true")).json();
+  assert.equal(enriched.items[0].suggestion.extractedPerfumeName, "Imagination");
+  assert.equal(enriched.items[0].suggestion.brandId, perfume.brand.id);
+  assert.equal(enriched.items[0].suggestion.registeredVariant.id, "77");
+  assert.ok(enriched.items[0].suggestion.evidence.includes("attribute: 10 ml"));
   assert.deepEqual(enriched.items[0].attributes, { brands: ["Listing brand"], volumesMl: ["10"] });
   const removed = (await request("GET", matching + "?sale=removed")).json();
   assert.deepEqual(removed.items.map(item => item.sku), ["456"]);

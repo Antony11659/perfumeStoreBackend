@@ -1,3 +1,4 @@
+import { createSkuMatcher } from "./skuSuggestions.js";
 import { createOzonClient } from "../ozon/ozonClient.js";
 import { bigint, createSku, errorSchema, maxId, object, skuFailure, skuText, standardErrors, text, uuid, volume } from "./erpSkuRoutes.js";
 import { compareProducts, fetchNonArchivedProducts, fetchProductAttributes, fetchProductAttributesBatch, fetchSkuProductEvidence, ignoreTable, readIgnoredSkus, readComparison, readComparisonCatalog, readShops } from "./skuMatchingService.js";
@@ -14,8 +15,10 @@ const shopSchema = object({
   state: { ...text, enum: ["notSynced", "syncing", "ready", "error", "unsupported"] },
   lastSync: stamps, stats: nullable(stats), message: nullable(text),
 });
-const suggestion = object({ perfumeId: nullable(bigint), perfumeName: nullable(text), brandName: nullable(text),
-  volumeMl: nullable(volume), extractedVolume: nullable(count) });
+const candidate = { perfumeId: nullable(bigint), perfumeName: nullable(text), brandId: nullable(uuid), brandName: nullable(text) };
+const suggestion = object({ ...candidate, extractedPerfumeName: nullable(text), volumeMl: nullable(volume), extractedVolume: nullable({ type: "number" }),
+  registeredVariant: nullable(object({ id: bigint, volumeMl: volume })), alternatives: array(object(candidate)),
+  confidence: { ...text, enum: ["exact", "possible", "partial", "none"] }, warnings: array(text), evidence: array(text) });
 const attributes = object({ brands: array(text), volumesMl: array(text) });
 const row = object({
   sku: skuText, name: text, offerId: nullable(text), imageUrl: nullable(text),
@@ -40,7 +43,7 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     if (revision !== comparisonRevision) return;
     for (const [shopId, entry] of ready) {
       if (snapshots.get(shopId) === entry) {
-        entry.comparison = compareProducts(shopId, entry.products, ...catalog);
+        entry.comparison = compareProducts(shopId, entry.products, ...catalog, null);
       }
     }
   }
@@ -69,8 +72,8 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
         let client;
         try { client = ozonFactory(shop.code); } catch { throw new Error("Marketplace credentials are unavailable for this shop."); }
         const products = await fetchNonArchivedProducts(client, undefined, shop.code);
-        const comparison = await readComparison(db, shop.id, products);
-        Object.assign(entry, { state: "ready", lastSync: new Date().toISOString(), products, comparison, client });
+        const { stats } = await readComparison(db, shop.id, products);
+        Object.assign(entry, { state: "ready", lastSync: new Date().toISOString(), products, comparison: { stats }, client });
       } catch (error) {
         const safe = /^(Marketplace |Internal catalog data )/.test(error.message);
         Object.assign(entry, { state: "error", message: safe ? error.message : "Shop synchronization failed." });
@@ -147,7 +150,12 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     const enrichment = ready && query.includeAttributes && productIds.length
       ? await fetchProductAttributesBatch(entry.client, productIds, AbortSignal.timeout(5000)).catch(() => null)
       : null;
-    const items = page.map(item => ({ ...item, attributes: enrichment?.get(item.productId) ?? null }));
+    const suggest = page.some(item => item.status === "unmatched")
+      ? createSkuMatcher(comparison.perfumes) : null;
+    const items = page.map(item => {
+      const attributes = enrichment?.get(item.productId) ?? null;
+      return { ...item, attributes, suggestion: item.status === "unmatched" ? suggest({ ...item, attributes }) : null };
+    });
     return { items, total: rows.length, stats: comparison.stats, ignoreAvailable: comparison.ignoreAvailable,
       lastSync: ready ? entry.lastSync : null, page: query.page, pageSize: query.pageSize };
   });

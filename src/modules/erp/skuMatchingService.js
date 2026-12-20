@@ -1,3 +1,4 @@
+import { createSkuMatcher } from "./skuSuggestions.js";
 const PAGE_SIZE = 1000;
 const INFO_SIZE = 100;
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -166,26 +167,12 @@ async function readPages(db, table, projection, activePerfumesOnly = false) {
 export const readShops = db => readPages(db, "shops", "id,name,code,marketplace,is_active");
 const eligible = mapping => mapping.is_active && !mapping.is_archived;
 const groupKey = m => JSON.stringify([m.shop_id, m.perfume_id, m.volume_ml]);
-const normalize = value => value.trim().toLowerCase();
 
 export function suggestMatch(productName, perfumes) {
-  const normalized = normalize(productName);
-  const amounts = [...new Set([...normalized.matchAll(/(?:^|[^\d.,])(\d+)\s*(?:мл|ml)(?=$|[^\p{L}])/giu)].map(match => Number(match[1])))];
-  const words = value => normalize(value).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  const title = " " + words(normalized) + " ";
-  const candidates = perfumes.flatMap(perfume => {
-    const name = words(perfume.name);
-    if (name.length < 2 || !title.includes(" " + name + " ")) return [];
-    const brand = perfume.brand?.name ? words(perfume.brand.name) : "";
-    return [{ perfume, score: name.length + (brand && title.includes(" " + brand + " ") ? 1000 : 0) }];
-  }).sort((a, b) => b.score - a.score);
-  const best = candidates[0]?.score !== candidates[1]?.score ? candidates[0]?.perfume : undefined;
-  const extractedVolume = amounts.length === 1 ? amounts[0] : null;
-  const volumeMl = best?.variants?.some(row => row.volume_ml === extractedVolume) ? extractedVolume : null;
-  return { perfumeId: best?.id ?? null, perfumeName: best?.name ?? null, brandName: best?.brand?.name ?? null, volumeMl, extractedVolume };
+  return createSkuMatcher(perfumes)({ name: productName });
 }
 
-export function compareProducts(shopId, products, mappings, perfumes, detached = [], ignored = []) {
+export function compareProducts(shopId, products, mappings, perfumes, detached = [], ignored = [], suggest = createSkuMatcher(perfumes)) {
   const bySku = new Map(mappings.map(row => [row.sku, row]));
   const groups = new Map();
   for (const mapping of mappings.filter(eligible)) {
@@ -208,7 +195,7 @@ export function compareProducts(shopId, products, mappings, perfumes, detached =
       shopName: found.shops?.name ?? null, volumeMl: found.volume_ml,
     } : null;
     return { ...product, status, mapping, ignored: ignoredSkus.has(product.sku),
-      suggestion: status === "unmatched" ? suggestMatch(product.name, perfumes) : null };
+      suggestion: status === "unmatched" ? suggest?.(product) ?? null : null };
   });
   const eligibleRows = rows.filter(row => !row.ignored && !row.removedFromSale);
   const matched = eligibleRows.filter(row => row.status === "matched").length;
@@ -224,7 +211,7 @@ export function compareProducts(shopId, products, mappings, perfumes, detached =
 export function readComparisonCatalog(db) {
   return Promise.all([
     readPages(db, "shop_products", "id,sku,shop_id,perfume_id:perfume_id::text,volume_ml,is_active,is_archived,shops(name),perfume_variants(perfumes(name))"),
-    readPages(db, "perfumes", "id:id::text,name,brand:brands(name),variants:perfume_variants(volume_ml)", true),
+    readPages(db, "perfumes", "id:id::text,name,brand:brands(id,name),variants:perfume_variants(id:id::text,volume_ml)", true),
     readDetachedSkus(db),
     readIgnoredSkus(db),
   ]);
@@ -232,7 +219,7 @@ export function readComparisonCatalog(db) {
 
 export async function readComparison(db, shopId, products) {
   const catalog = await readComparisonCatalog(db);
-  return { ...compareProducts(shopId, products, ...catalog), ignoreAvailable: catalog[3] !== null };
+  return { ...compareProducts(shopId, products, ...catalog, null), perfumes: catalog[1], ignoreAvailable: catalog[3] !== null };
 }
 
 export const readDetachedSkus = db => readPages(db, "erp_unmatched_skus", "id,sku,shop_id");
