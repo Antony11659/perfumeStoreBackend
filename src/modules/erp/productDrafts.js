@@ -1,5 +1,6 @@
+import { hasDesigner } from "./descriptionPolicy.js";
 import { motiveV1 as template } from "./motiveTemplate.js";
-import { compareProducts, fetchNonArchivedProducts, fragranceWorkspace, readComparisonCatalog, targetVolumes } from "./skuMatchingService.js";
+import { readBrandNames, compareProducts, fetchNonArchivedProducts, fragranceWorkspace, readComparisonCatalog, targetVolumes } from "./skuMatchingService.js";
 
 export function supportsDrafts(shop) {
   return shop.code === template.shopCode && shop.marketplace.toLowerCase() === "ozon" && shop.is_active;
@@ -85,7 +86,7 @@ function buildDraft(shop, perfume, brand, grouping, volumeMl, offerId, schema) {
 export async function prepareDrafts(db, shop, entry, perfumeId, volumes) {
   if (!supportsDrafts(shop)) return failure("Unsupported shop", "Preparation is available for active Motive only.");
   if (!freshSnapshot(entry)) return failure("Stale coverage", "Refresh marketplace coverage before preparing cards.");
-  const catalog = await readComparisonCatalog(db);
+  const [catalog, brands] = await Promise.all([readComparisonCatalog(db), readBrandNames(db)]);
   const perfume = catalog[1].find(p => p.id === perfumeId);
   if (!perfume?.name?.trim()) return failure("Missing information", "An active master fragrance with a name is required.");
   if (!["U", "M", "W"].includes(perfume.gender)) return failure("Missing information", "Master gender must be U, M or W.");
@@ -114,6 +115,9 @@ export async function prepareDrafts(db, shop, entry, perfumeId, volumes) {
   }
   const grouping = item.status === "missing" ? perfume.name : await readGrouping(entry.client, rows);
   if (!grouping) return failure("Mapping conflict", "Existing grouping, approval or declared volume is missing or inconsistent.");
+  if (!perfume.brand?.name || [perfume.name, grouping].some(value => hasDesigner(value, [...brands, perfume.brand.name]))) {
+    return failure("Identity review", "Check the master brand, name and existing grouping for designer references. Resolve manually.");
+  }
   const { result } = await entry.client.post("/v1/description-category/attribute", {
     description_category_id: template.categoryId, type_id: template.typeId, language: "DEFAULT",
   }, { signal: AbortSignal.timeout(10000), redirect: "error" });

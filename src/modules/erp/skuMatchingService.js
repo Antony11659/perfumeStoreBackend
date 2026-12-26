@@ -177,6 +177,10 @@ async function readPages(db, table, projection, activePerfumesOnly = false) {
   }
 }
 
+export async function readBrandNames(db) {
+  return (await readPages(db, "brands", "id,name")).map(row => row.name);
+}
+
 export const readShops = db => readPages(db, "shops", "id,name,code,marketplace,is_active");
 const eligible = mapping => mapping.is_active && !mapping.is_archived;
 const groupKey = m => JSON.stringify([m.shop_id, m.perfume_id, m.volume_ml]);
