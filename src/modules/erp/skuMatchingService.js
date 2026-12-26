@@ -303,7 +303,7 @@ export const readActiveIds = db => readPages(db, "perfumes", "id:id::text", true
 export function readComparisonCatalog(db, includeImages = false) {
   return Promise.all([
     readPages(db, "shop_products", "id,sku,shop_id,perfume_id:perfume_id::text,volume_ml,is_active,is_archived,shops(name),perfume_variants(perfumes(name))"),
-    readPages(db, "perfumes", "id:id::text,name,gender,brand:brands(id,name),variants:perfume_variants(id:id::text,volume_ml)" +
+    readPages(db, "perfumes", "id:id::text,name,gender,fragrance_family,brand:brands(id,name),variants:perfume_variants(id:id::text,volume_ml)" +
       (includeImages ? ",images:perfume_images(image_type,image_url,is_primary)" : ""), true),
     readDetachedSkus(db),
     readIgnoredSkus(db),

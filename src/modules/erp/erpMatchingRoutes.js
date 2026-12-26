@@ -148,14 +148,25 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     vatPolicy: text, barcodePolicy: text, attributes: array(object({ id: count, dictionaryId: count, value: text }, ["id", "value"])),
     description: nullable(text), images: array(text), validation: object({ publishable: flag, blockers: array(issue) }),
   });
+  const checks = array(object({ status: text, message: text }));
+  const wireItem = object({
+    offer_id: text, name: text, description_category_id: count, type_id: count, price: text, currency_code: text,
+    width: count, height: count, depth: count, dimension_unit: text, weight: count, weight_unit: text,
+    primary_image: text, images: array(text),
+    attributes: array(object({ complex_id: count, id: count,
+      values: array(object({ dictionary_value_id: count, value: text }, ["value"])) })),
+  }, ["offer_id", "name", "attributes"]);
+  const importPreview = object({ publishable: flag, shared: checks, volumes: array(object({ volumeMl: volume, checks })),
+    payload: object({ items: array(wireItem) }) });
   route("POST", "/marketplaces/shops/:shopId/drafts", "Prepare temporary product previews without importing", {
-    params, body: object({ perfumeId: bigint, volumes: { ...array(volume), minItems: 1, maxItems: 7, uniqueItems: true } }),
-    response: { 200: object({ drafts: array(draft), issues: array(issue) }) },
+    params, body: object({ perfumeId: bigint, volumes: { ...array(volume), minItems: 1, maxItems: 7, uniqueItems: true },
+      description: { ...text, maxLength: 4000 } }, ["perfumeId", "volumes"]),
+    response: { 200: object({ drafts: array(draft), issues: array(issue), importPreview }, ["drafts", "issues"]) },
   }, async ({ params, body }, reply) => {
     const shop = (await readShops(db)).find(s => s.id === params.shopId);
     if (!shop) return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Shop not found." });
     const entry = snapshots.get(shop.id);
-    const result = await prepareDrafts(db, shop, entry, body.perfumeId, body.volumes);
+    const result = await prepareDrafts(db, shop, entry, body.perfumeId, body.volumes, body.description);
     if (result.drafts.length && (entry !== snapshots.get(shop.id) || !freshSnapshot(entry))) {
       return { drafts: [], issues: [{ category: "Stale coverage", message: "Coverage changed. Refresh and try again." }] };
     }

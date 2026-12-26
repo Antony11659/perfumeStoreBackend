@@ -1,4 +1,5 @@
-import { hasDesigner } from "./descriptionPolicy.js";
+import { buildImportPreview, blocks } from "./ozonImportPreview.js";
+import { hasDesigner, validateDescription } from "./descriptionPolicy.js";
 import { motiveV1 as template } from "./motiveTemplate.js";
 import { readBrandNames, compareProducts, fetchNonArchivedProducts, fragranceWorkspace, readComparisonCatalog, targetVolumes } from "./skuMatchingService.js";
 
@@ -27,7 +28,7 @@ export function offerKey(value) {
   return normalize(match[1]) + ":" + (standardVolume(match[2]) ?? match[2]);
 }
 
-async function readGrouping(client, rows) {
+async function readGrouping(client, rows, brand) {
   if (!rows.length || rows.some(r => !r.approved || r.status !== "matched")) return null;
   const { result } = await client.post("/v4/product/info/attributes", {
     filter: { product_id: rows.map(r => r.productId), visibility: "ALL" }, limit: rows.length,
@@ -38,6 +39,8 @@ async function readGrouping(client, rows) {
     const card = result.find(p => String(p.id) === row.productId);
     if (!card || card.description_category_id !== template.categoryId || card.type_id !== template.typeId) return null;
     const values = id => card.attributes.filter(a => a.id === id).flatMap(a => a.values.map(v => v.value));
+    const brands = card.attributes.filter(a => a.id === 85).flatMap(a => a.values);
+    if (brands.length !== 1 || brands[0].dictionary_value_id !== brand.dictionaryId) return null;
     const group = values(9048);
     const volume = values(8163);
     if (group.length !== 1 || !group[0]?.trim() || volume.length !== 1 ||
@@ -48,12 +51,7 @@ async function readGrouping(client, rows) {
 }
 
 const failure = (category, message) => ({ drafts: [], issues: [{ category, message }] });
-const schemaBlockers = [
-  "Confirm the no-VAT import representation and whether barcode omission permits automatic assignment.",
-  "Confirm whether type attribute 8229 is required separately from type_id.",
-];
-
-function buildDraft(shop, perfume, brand, grouping, volumeMl, offerId, schema) {
+function buildDraft(shop, perfume, brand, grouping, volumeMl, offerId, description) {
   const config = template.volumes[volumeMl];
   const title = `Духи ${perfume.name}, ${brand.label}, ${volumeMl} мл`;
   const attributes = [
@@ -64,13 +62,8 @@ function buildDraft(shop, perfume, brand, grouping, volumeMl, offerId, schema) {
     { id: 22232, dictionaryId: template.customs.dictionaryId, value: template.customs.code + " — " + template.customs.name },
     { id: 23536, value: String(template.marking) },
   ];
-  const blockers = [
-    { category: "Image required", message: "Add approved marketplace images." },
-    { category: "Description required", message: "Add an approved product description." },
-    { category: "Compliance unverified", message: "Verify shelf life, customs classification, marking and tax treatment." },
-    ...schema.map(message => ({ category: "Import schema unresolved", message })),
-  ];
-  if (!perfume.brand?.name) blockers.push({ category: "Missing information", message: "Original brand unavailable." });
+  if (description) attributes.push({ id: 4191, value: description });
+  const blockers = description ? [] : [{ category: "Description required", message: "Add a valid product description." }];
   return {
     templateVersion: template.version, shop: { id: shop.id, name: shop.name, code: shop.code },
     perfume: { id: perfume.id, name: perfume.name, gender: perfume.gender, originalBrand: perfume.brand?.name ?? null },
@@ -79,11 +72,11 @@ function buildDraft(shop, perfume, brand, grouping, volumeMl, offerId, schema) {
     dimensionUnit: template.dimensionUnit, weightUnit: template.weightUnit,
     shelfLifeDays: template.shelfLifeDays, customs: template.customs, marking: template.marking,
     vatPolicy: template.vat, barcodePolicy: template.barcodePolicy, attributes,
-    description: null, images: [], validation: { publishable: false, blockers },
+    description: description || null, images: [], validation: { publishable: false, blockers },
   };
 }
 
-export async function prepareDrafts(db, shop, entry, perfumeId, volumes) {
+export async function prepareDrafts(db, shop, entry, perfumeId, volumes, description = "") {
   if (!supportsDrafts(shop)) return failure("Unsupported shop", "Preparation is available for active Motive only.");
   if (!freshSnapshot(entry)) return failure("Stale coverage", "Refresh marketplace coverage before preparing cards.");
   const [catalog, brands] = await Promise.all([readComparisonCatalog(db), readBrandNames(db)]);
@@ -113,20 +106,14 @@ export async function prepareDrafts(db, shop, entry, perfumeId, volumes) {
   if (item.status === "unknown" || !volumes.some(v => item.eligible.includes(v) && prior.eligible.includes(v))) {
     return failure("Mapping conflict", "Live coverage no longer confirms these volumes. Refresh and review SKU matching.");
   }
-  const grouping = item.status === "missing" ? perfume.name : await readGrouping(entry.client, rows);
+  const grouping = item.status === "missing" ? perfume.name : await readGrouping(entry.client, rows, brand);
   if (!grouping) return failure("Mapping conflict", "Existing grouping, approval or declared volume is missing or inconsistent.");
   if (!perfume.brand?.name || [perfume.name, grouping].some(value => hasDesigner(value, [...brands, perfume.brand.name]))) {
     return failure("Identity review", "Check the master brand, name and existing grouping for designer references. Resolve manually.");
   }
-  const { result } = await entry.client.post("/v1/description-category/attribute", {
-    description_category_id: template.categoryId, type_id: template.typeId, language: "DEFAULT",
-  }, { signal: AbortSignal.timeout(10000), redirect: "error" });
-  if (!Array.isArray(result) || !result.length) return failure("Missing information", "Category definitions unavailable.");
-  const schema = [...schemaBlockers];
-  const ids = [85, 9048, 8163, 8205, 22232, 23536];
-  for (const id of ids) if (!result.some(a => a.id === id)) schema.push(`Configured attribute ${id} is unavailable.`);
-  for (const attr of result) {
-    if (attr.is_required && attr.id !== 8229 && !ids.includes(attr.id)) schema.push(`Required attribute ${attr.id} is missing.`);
+  if (description) {
+    const errors = validateDescription(description, perfume, [...brands, perfume.brand.name]);
+    if (errors.length) return failure("Invalid description", errors.join(" "));
   }
   const keys = new Map();
   for (const [offer, source] of offers) keys.set(offerKey(offer), source);
@@ -141,8 +128,14 @@ export async function prepareDrafts(db, shop, entry, perfumeId, volumes) {
     } else if (!["price", "width", "height", "depth", "weight"].every(k => template.volumes?.[v]?.[k] > 0)) {
       issues.push({ category: "Missing configuration", message: `Incomplete template for ${v} ml.` });
     } else {
-      drafts.push(buildDraft(shop, perfume, brand, grouping, v, offerId, schema));
+      drafts.push(buildDraft(shop, perfume, brand, grouping, v, offerId, description));
     }
   }
-  return { drafts, issues };
+  if (!drafts.length) return { drafts, issues };
+  const importPreview = await buildImportPreview(entry.client, drafts);
+  drafts.forEach((draft, i) => {
+    for (const check of [...importPreview.shared, ...importPreview.volumes[i].checks].filter(blocks))
+      draft.validation.blockers.push({ category: check.status, message: check.message });
+  });
+  return { drafts, issues, importPreview };
 }
