@@ -1,7 +1,7 @@
 import { createSkuMatcher } from "./skuSuggestions.js";
 import { createOzonClient } from "../ozon/ozonClient.js";
 import { bigint, createSku, errorSchema, maxId, object, skuFailure, skuText, standardErrors, text, uuid, volume } from "./erpSkuRoutes.js";
-import { fragranceCoverage, referenceAssortment, readActiveIds, compareProducts, fetchNonArchivedProducts, fetchProductAttributes, fetchProductAttributesBatch, fetchSkuProductEvidence, ignoreTable, readIgnoredSkus, readComparison, readComparisonCatalog, readShops } from "./skuMatchingService.js";
+import { fragranceWorkspace, fragranceCoverage, referenceAssortment, readActiveIds, compareProducts, fetchNonArchivedProducts, fetchProductAttributes, fetchProductAttributesBatch, fetchSkuProductEvidence, ignoreTable, readIgnoredSkus, readComparison, readComparisonCatalog, readShops } from "./skuMatchingService.js";
 
 const nullable = schema => ({ ...schema, nullable: true });
 const array = items => ({ type: "array", items });
@@ -10,11 +10,13 @@ const flag = { type: "boolean" };
 const stamps = nullable({ ...text, format: "date-time" });
 const status = { ...text, enum: ["matched", "unmatched", "otherShop", "inactive", "archived", "ambiguous", "catalogConflict"] };
 const stats = object({ total: count, matched: count, unmatched: count, conflicts: count, ignored: count, completion: { type: "number" } });
+const coverageSchema = object({ total: count, listed: nullable(count), missing: nullable(count),
+  unknown: count, unresolvedSkus: nullable(count) });
+const conflicts = array(object({ sku: skuText, status: text, volumeMl: nullable(volume) }));
 const shopSchema = object({
   id: uuid, name: text, marketplace: text, is_active: flag,
   state: { ...text, enum: ["notSynced", "syncing", "ready", "error", "unsupported"] },
-  coverage: nullable(object({ total: count, listed: nullable(count), missing: nullable(count),
-    unknown: count, unresolvedSkus: nullable(count) })),
+  coverage: nullable(coverageSchema),
   lastSync: stamps, stats: nullable(stats), message: nullable(text),
 });
 const candidate = { perfumeId: nullable(bigint), perfumeName: nullable(text), brandId: nullable(uuid), brandName: nullable(text) };
@@ -130,6 +132,23 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
   });
 
   const params = object({ shopId: uuid });
+  route("GET", "/marketplaces/shops/:shopId/coverage", "Inspect fragrance and volume coverage", {
+    params,
+    response: { 200: object({ lastSync: stamps, coverage: coverageSchema, targetVolumes: array(volume),
+      potentialCards: nullable(count), unassigned: conflicts, items: array(object({
+        perfumeId: bigint, name: text, brandId: nullable(uuid), brandName: nullable(text), imageUrl: nullable(text),
+        existing: array(volume), missing: array(volume), eligible: array(volume), unavailable: array(volume),
+        unknownVolumes: array(volume), status: text, conflicts,
+      })) }) },
+  }, async ({ params }, reply) => {
+    const shop = (await readShops(db)).find(s => s.id === params.shopId && s.marketplace.toLowerCase() === "ozon");
+    if (!shop) return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Shop not found." });
+    const catalog = await readComparisonCatalog(db, true);
+    const entry = snapshots.get(shop.id);
+    const rows = entry?.state === "ready" ? compareProducts(shop.id, entry.products, ...catalog, null).rows : null;
+    return { lastSync: entry?.lastSync ?? null, ...fragranceWorkspace(catalog[1], rows) };
+  });
+
   route("GET", "/marketplaces/shops/:shopId/matching", "Get matching results for the last marketplace sync using the current catalog", {
     params,
     description: "Includes non-archived Ozon products, including products without stock.",

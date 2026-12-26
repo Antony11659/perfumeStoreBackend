@@ -6,7 +6,7 @@ import { requireErpStaff } from "../src/modules/erp/erpAuth.js";
 import { erpBearer } from "../src/modules/erp/erpRoutes.js";
 import erpSkuRoutes from "../src/modules/erp/erpSkuRoutes.js";
 import erpMatchingRoutes from "../src/modules/erp/erpMatchingRoutes.js";
-import { fragranceCoverage, referenceAssortment, compareProducts, fetchNonArchivedProducts, suggestMatch } from "../src/modules/erp/skuMatchingService.js";
+import { fragranceWorkspace, fragranceCoverage, referenceAssortment, compareProducts, fetchNonArchivedProducts, suggestMatch } from "../src/modules/erp/skuMatchingService.js";
 
 const shop = { id: "aaaaaaaa-0000-4000-8000-000000000001", name: "Test shop", marketplace: "Ozon", code: "fixture", is_active: true };
 const other = "aaaaaaaa-0000-4000-8000-000000000002";
@@ -220,7 +220,7 @@ test("staff protects all routes and batch replay does not overwrite changed or c
   const batch = base + "/" + shop.id + "/mappings/batch";
   const skuPath = "/erp/perfumes/" + perfume.id + "/skus";
   const request = (method, url, payload) => app.inject({ method, url, headers: staff, payload });
-  for (const [method, url] of [["POST",batch], ["GET",base], ["POST","/erp/marketplaces/sync"], ["GET",base+"/"+shop.id+"/matching"],
+  for (const [method, url] of [["POST",batch], ["GET",base], ["GET",base+"/"+shop.id+"/coverage"], ["POST","/erp/marketplaces/sync"], ["GET",base+"/"+shop.id+"/matching"],
     ["GET",base+"/"+shop.id+"/matching/123/attributes"], ["GET",base+"/"+shop.id+"/products/123"], ["PUT",base+"/"+shop.id+"/ignored/123"], ["POST",skuPath], ["PATCH",skuPath+"/"+mappingId], ["DELETE",skuPath+"/"+mappingId]]) {
     assert.equal((await app.inject({ method, url })).statusCode, 401);
     assert.equal((await app.inject({ method, url, headers: { authorization: "Bearer fixture.other.token" } })).statusCode, 403);
@@ -252,6 +252,10 @@ test("staff protects all routes and batch replay does not overwrite changed or c
   await new Promise(resolve => setImmediate(resolve));
   const matches = await request("GET",base+"/"+shop.id+"/matching?pageSize=1&status=unmatched");
   assert.equal(matches.statusCode, 200);
+  const detail = (await request("GET", base+"/"+shop.id+"/coverage")).json();
+  assert.deepEqual(detail.coverage, (await request("GET", base)).json()[0].coverage);
+  assert.equal(detail.items[0].status, "unknown");
+  assert.equal(detail.potentialCards, 0);
   assert.equal(matches.json().items.length, 1);
   assert.equal(matches.json().items[0].suggestion.volumeMl, 10);
   assert.equal(matches.json().total, 1);
@@ -321,4 +325,19 @@ test("coverage separates unique listings, uncertain identities and confirmed gap
   assert.equal(fragranceCoverage(assortment, [row("2", { mapping: { perfumeId: "2", volumeMl: 99 } })]).listed, 0);
   assert.equal(fragranceCoverage(assortment, null).missing, null);
   assert.equal(fragranceCoverage(assortment, []).missing, 3);
+});
+
+test("preparation counts only registered, missing, unambiguous volumes", () => {
+  const catalog = [perfume, { ...perfume, id: "2" }, { ...perfume, id: "3", is_archived: true }];
+  const mapping = { perfumeId: perfume.id, volumeMl: 10 };
+  const rows = [{ mapping, status: "matched" }, { mapping: { ...mapping, volumeMl: 5 }, status: "ambiguous" }];
+  const result = fragranceWorkspace(catalog, rows);
+  assert.deepEqual(result.coverage, fragranceCoverage(referenceAssortment(catalog), rows));
+  assert.deepEqual(result.items.map(i => i.status), ["partial", "missing"]);
+  assert.deepEqual(result.items[0].unknownVolumes, [5]);
+  assert.deepEqual(result.items[0].eligible, []);
+  assert.deepEqual(result.items[1].eligible, [10]);
+  assert.equal(result.potentialCards, 1);
+  assert.equal(fragranceWorkspace(catalog, null).potentialCards, null);
+  assert.equal(fragranceWorkspace(catalog, [...rows, { status: "otherShop" }]).potentialCards, 0);
 });

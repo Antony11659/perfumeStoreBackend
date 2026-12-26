@@ -213,42 +213,81 @@ export function referenceAssortment(perfumes) {
   return new Map(perfumes.filter(p => !p.is_archived).map(p => [p.id, p.variants]));
 }
 
-export function fragranceCoverage(assortment, rows) {
-  const total = assortment.size;
-  if (!rows) return { total, listed: null, missing: null, unknown: total, unresolvedSkus: null };
-  const listed = new Set();
-  const uncertain = new Set();
-  let unassigned = false;
+export const targetVolumes = [1, 3, 5, 10, 20, 30, 50];
+
+function coverageEvidence(assortment, rows) {
+  const evidence = new Map(Array.from(assortment.keys(), id => [id, { volumes: new Set(), conflicts: [] }]));
+  const unassigned = [];
   let unresolvedSkus = 0;
-  for (const row of rows) {
+  for (const row of rows ?? []) {
     if (row.removedFromSale || row.ignored) continue;
     const mapping = row.mapping;
-    // A matched SKU for an archived master is outside this assortment.
-    if (row.status === "matched" && mapping && !assortment.has(mapping.perfumeId)) continue;
-    if (row.status === "matched" && assortment.get(mapping?.perfumeId)?.some(v => v.volume_ml === mapping.volumeMl)) {
-      listed.add(mapping.perfumeId);
+    const item = evidence.get(mapping?.perfumeId);
+    if (row.status === "matched" && mapping && !item) continue;
+    if (row.status === "matched" && item && assortment.get(mapping.perfumeId).some(v => v.volume_ml === mapping.volumeMl)) {
+      item.volumes.add(mapping.volumeMl);
+      continue;
+    }
+    unresolvedSkus++;
+    const conflict = { sku: row.sku, status: row.status === "matched" ? "invalidVariant" : row.status,
+      volumeMl: mapping?.volumeMl ?? null };
+    if (mapping && ["matched", "ambiguous", "inactive", "archived"].includes(row.status)) {
+      item?.conflicts.push(conflict);
     } else {
-      unresolvedSkus++;
-      if (mapping && ["matched", "ambiguous", "inactive", "archived"].includes(row.status)) {
-        if (assortment.has(mapping.perfumeId)) uncertain.add(mapping.perfumeId);
-      } else {
-        unassigned = true;
-      }
+      unassigned.push(conflict);
     }
   }
-  // An unidentified listing could represent any otherwise absent fragrance.
-  const remaining = total - listed.size;
-  for (const id of listed) uncertain.delete(id);
-  const unknown = unassigned ? remaining : uncertain.size;
-  return { total, listed: listed.size, missing: remaining - unknown, unknown, unresolvedSkus };
+  let listed = 0;
+  let unknown = 0;
+  for (const item of evidence.values()) {
+    if (item.volumes.size) {
+      item.status = targetVolumes.every(v => item.volumes.has(v)) ? "complete" : "partial";
+      listed++;
+    } else if (!rows || unassigned.length || item.conflicts.length) {
+      item.status = "unknown";
+      unknown++;
+    } else {
+      item.status = "missing";
+    }
+  }
+  const total = assortment.size;
+  const coverage = { total, listed: rows ? listed : null, missing: rows ? total - listed - unknown : null,
+    unknown, unresolvedSkus: rows ? unresolvedSkus : null };
+  return { evidence, coverage, unassigned };
+}
+
+export function fragranceCoverage(assortment, rows) {
+  return coverageEvidence(assortment, rows).coverage;
+}
+
+export function fragranceWorkspace(perfumes, rows) {
+  const assortment = referenceAssortment(perfumes);
+  const { evidence, coverage, unassigned } = coverageEvidence(assortment, rows);
+  let potentialCards = 0;
+  const items = perfumes.filter(p => evidence.has(p.id)).map(p => {
+    const { volumes, conflicts, status } = evidence.get(p.id);
+    const existing = [...volumes].sort((a, b) => a - b);
+    const absent = targetVolumes.filter(v => !volumes.has(v));
+    const unavailable = absent.filter(v => !p.variants.some(variant => variant.volume_ml === v));
+    const unknownVolumes = absent.filter(v => status === "unknown" || unassigned.length || conflicts.some(c => c.volumeMl === v));
+    const missing = absent.filter(v => !unknownVolumes.includes(v));
+    const eligible = missing.filter(v => !unavailable.includes(v));
+    potentialCards += eligible.length;
+    const masters = (p.images ?? []).filter(i => i.image_type === "master" && i.image_url);
+    return { perfumeId: p.id, name: p.name, brandId: p.brand?.id ?? null, brandName: p.brand?.name ?? null,
+      imageUrl: (masters.find(i => i.is_primary) ?? masters[0])?.image_url ?? null,
+      existing, missing, eligible, unavailable, unknownVolumes, status, conflicts };
+  });
+  return { coverage, targetVolumes, potentialCards: rows ? potentialCards : null, unassigned, items };
 }
 
 export const readActiveIds = db => readPages(db, "perfumes", "id:id::text", true);
 
-export function readComparisonCatalog(db) {
+export function readComparisonCatalog(db, includeImages = false) {
   return Promise.all([
     readPages(db, "shop_products", "id,sku,shop_id,perfume_id:perfume_id::text,volume_ml,is_active,is_archived,shops(name),perfume_variants(perfumes(name))"),
-    readPages(db, "perfumes", "id:id::text,name,brand:brands(id,name),variants:perfume_variants(id:id::text,volume_ml)", true),
+    readPages(db, "perfumes", "id:id::text,name,brand:brands(id,name),variants:perfume_variants(id:id::text,volume_ml)" +
+      (includeImages ? ",images:perfume_images(image_type,image_url,is_primary)" : ""), true),
     readDetachedSkus(db),
     readIgnoredSkus(db),
   ]);
