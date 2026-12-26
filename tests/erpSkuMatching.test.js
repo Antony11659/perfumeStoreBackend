@@ -220,7 +220,7 @@ test("staff protects all routes and batch replay does not overwrite changed or c
   const batch = base + "/" + shop.id + "/mappings/batch";
   const skuPath = "/erp/perfumes/" + perfume.id + "/skus";
   const request = (method, url, payload) => app.inject({ method, url, headers: staff, payload });
-  for (const [method, url] of [["POST",batch], ["GET",base], ["GET",base+"/"+shop.id+"/coverage"], ["POST","/erp/marketplaces/sync"], ["GET",base+"/"+shop.id+"/matching"],
+  for (const [method, url] of [["POST",batch], ["GET",base], ["GET",base+"/"+shop.id+"/coverage"], ["POST",base+"/"+shop.id+"/drafts"], ["POST","/erp/marketplaces/sync"], ["GET",base+"/"+shop.id+"/matching"],
     ["GET",base+"/"+shop.id+"/matching/123/attributes"], ["GET",base+"/"+shop.id+"/products/123"], ["PUT",base+"/"+shop.id+"/ignored/123"], ["POST",skuPath], ["PATCH",skuPath+"/"+mappingId], ["DELETE",skuPath+"/"+mappingId]]) {
     assert.equal((await app.inject({ method, url })).statusCode, 401);
     assert.equal((await app.inject({ method, url, headers: { authorization: "Bearer fixture.other.token" } })).statusCode, 403);

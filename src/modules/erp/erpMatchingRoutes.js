@@ -1,3 +1,4 @@
+import { freshSnapshot, prepareDrafts, supportsDrafts } from "./productDrafts.js";
 import { createSkuMatcher } from "./skuSuggestions.js";
 import { createOzonClient } from "../ozon/ozonClient.js";
 import { bigint, createSku, errorSchema, maxId, object, skuFailure, skuText, standardErrors, text, uuid, volume } from "./erpSkuRoutes.js";
@@ -93,6 +94,10 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
         response: { ...standardErrors, ...schema.response },
       },
       async preValidation(request, reply) {
+        if (url.endsWith("/drafts") && (typeof request.body?.perfumeId !== "string" ||
+            !Array.isArray(request.body.volumes) || !request.body.volumes.every(Number.isInteger))) {
+          return reply.code(400).send({ code: "ERP_INVALID_VOLUMES", message: "Use a string perfume ID and integer volumes." });
+        }
         const records = request.body?.records;
         if (Array.isArray(records) && records.some(record => typeof record?.sku !== "string" || typeof record?.perfume_id !== "string")) {
           return reply.code(400).send({ code: "ERP_INVALID_IDENTIFIERS", message: "Send SKUs and perfume identifiers as strings." });
@@ -132,9 +137,34 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
   });
 
   const params = object({ shopId: uuid });
+  const issue = object({ category: text, message: text });
+  const draft = object({
+    templateVersion: count, shop: object({ id: uuid, name: text, code: text }),
+    perfume: object({ id: bigint, name: text, gender: text, originalBrand: nullable(text) }),
+    volumeMl: volume, offerId: text, title: text, categoryId: count, typeId: count, ozonBrand: text, grouping: text,
+    price: count, currency: text, width: count, height: count, depth: count, weight: count,
+    dimensionUnit: text, weightUnit: text, shelfLifeDays: count,
+    customs: object({ code: text, name: text, dictionaryId: count }), marking: flag,
+    vatPolicy: text, barcodePolicy: text, attributes: array(object({ id: count, dictionaryId: count, value: text }, ["id", "value"])),
+    description: nullable(text), images: array(text), validation: object({ publishable: flag, blockers: array(issue) }),
+  });
+  route("POST", "/marketplaces/shops/:shopId/drafts", "Prepare temporary product previews without importing", {
+    params, body: object({ perfumeId: bigint, volumes: { ...array(volume), minItems: 1, maxItems: 7, uniqueItems: true } }),
+    response: { 200: object({ drafts: array(draft), issues: array(issue) }) },
+  }, async ({ params, body }, reply) => {
+    const shop = (await readShops(db)).find(s => s.id === params.shopId);
+    if (!shop) return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Shop not found." });
+    const entry = snapshots.get(shop.id);
+    const result = await prepareDrafts(db, shop, entry, body.perfumeId, body.volumes);
+    if (result.drafts.length && (entry !== snapshots.get(shop.id) || !freshSnapshot(entry))) {
+      return { drafts: [], issues: [{ category: "Stale coverage", message: "Coverage changed. Refresh and try again." }] };
+    }
+    return result;
+  });
+
   route("GET", "/marketplaces/shops/:shopId/coverage", "Inspect fragrance and volume coverage", {
     params,
-    response: { 200: object({ lastSync: stamps, coverage: coverageSchema, targetVolumes: array(volume),
+    response: { 200: object({ canPrepare: flag, lastSync: stamps, coverage: coverageSchema, targetVolumes: array(volume),
       potentialCards: nullable(count), unassigned: conflicts, items: array(object({
         perfumeId: bigint, name: text, brandId: nullable(uuid), brandName: nullable(text), imageUrl: nullable(text),
         existing: array(volume), missing: array(volume), eligible: array(volume), unavailable: array(volume),
@@ -146,7 +176,7 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     const catalog = await readComparisonCatalog(db, true);
     const entry = snapshots.get(shop.id);
     const rows = entry?.state === "ready" ? compareProducts(shop.id, entry.products, ...catalog, null).rows : null;
-    return { lastSync: entry?.lastSync ?? null, ...fragranceWorkspace(catalog[1], rows) };
+    return { canPrepare: supportsDrafts(shop), lastSync: entry?.lastSync ?? null, ...fragranceWorkspace(catalog[1], rows) };
   });
 
   route("GET", "/marketplaces/shops/:shopId/matching", "Get matching results for the last marketplace sync using the current catalog", {

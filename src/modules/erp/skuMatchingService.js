@@ -10,7 +10,7 @@ function marketplaceId(value) {
 
 const missingSku = value => value == null || value === 0 || value === "0";
 
-export async function fetchNonArchivedProducts(client, wait = sleep, shopCode) {
+export async function fetchNonArchivedProducts(client, wait = sleep, shopCode, offers) {
   async function post(path, payload) {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -54,6 +54,16 @@ export async function fetchNonArchivedProducts(client, wait = sleep, shopCode) {
   const listings = await readListings("ALL");
   const removed = await readListings("REMOVED_FROM_SALE");
 
+  if (offers) {
+    // Include archived cards and offers without an assigned primary SKU.
+    for (const [source, list] of [["active", listings], ["archived", await readListings("ARCHIVED")]]) {
+      for (const row of list.values()) {
+        const offer = marketplaceText(row.offer_id);
+        if (!offer) throw new Error("Marketplace offer identity unavailable.");
+        offers.set(offer, source);
+      }
+    }
+  }
   const products = new Map();
   const ids = [...listings.keys()];
   for (let offset = 0; offset < ids.length; offset += INFO_SIZE) {
@@ -72,6 +82,7 @@ export async function fetchNonArchivedProducts(client, wait = sleep, shopCode) {
       const source = missingSku(listing.sku) ? info.sku : listing.sku;
       const sku = marketplaceId(source);
       const offerId = marketplaceText(info.offer_id) ?? marketplaceText(listing.offer_id);
+      if (offers && offerId && !offers.has(offerId)) offers.set(offerId, "active");
       if (!sku) {
         if (info.statuses?.is_created === false && missingSku(listing.sku) && missingSku(info.sku)
           && Array.isArray(info.sources) && info.sources.length === 0) {
@@ -86,6 +97,8 @@ export async function fetchNonArchivedProducts(client, wait = sleep, shopCode) {
       }
       products.set(sku, {
         ...productMetadata(info),
+        ...(offers && { approved: info.statuses?.moderate_status === "approved" &&
+          info.statuses.validation_status === "success" && !info.errors?.length }),
         sku, productId: id, name: marketplaceText(info.name) ?? "Product title unavailable",
         offerId,
         removedFromSale: removed.has(id),
@@ -286,7 +299,7 @@ export const readActiveIds = db => readPages(db, "perfumes", "id:id::text", true
 export function readComparisonCatalog(db, includeImages = false) {
   return Promise.all([
     readPages(db, "shop_products", "id,sku,shop_id,perfume_id:perfume_id::text,volume_ml,is_active,is_archived,shops(name),perfume_variants(perfumes(name))"),
-    readPages(db, "perfumes", "id:id::text,name,brand:brands(id,name),variants:perfume_variants(id:id::text,volume_ml)" +
+    readPages(db, "perfumes", "id:id::text,name,gender,brand:brands(id,name),variants:perfume_variants(id:id::text,volume_ml)" +
       (includeImages ? ",images:perfume_images(image_type,image_url,is_primary)" : ""), true),
     readDetachedSkus(db),
     readIgnoredSkus(db),
