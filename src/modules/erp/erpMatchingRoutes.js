@@ -1,7 +1,7 @@
 import { createSkuMatcher } from "./skuSuggestions.js";
 import { createOzonClient } from "../ozon/ozonClient.js";
 import { bigint, createSku, errorSchema, maxId, object, skuFailure, skuText, standardErrors, text, uuid, volume } from "./erpSkuRoutes.js";
-import { compareProducts, fetchNonArchivedProducts, fetchProductAttributes, fetchProductAttributesBatch, fetchSkuProductEvidence, ignoreTable, readIgnoredSkus, readComparison, readComparisonCatalog, readShops } from "./skuMatchingService.js";
+import { fragranceCoverage, referenceAssortment, readActiveIds, compareProducts, fetchNonArchivedProducts, fetchProductAttributes, fetchProductAttributesBatch, fetchSkuProductEvidence, ignoreTable, readIgnoredSkus, readComparison, readComparisonCatalog, readShops } from "./skuMatchingService.js";
 
 const nullable = schema => ({ ...schema, nullable: true });
 const array = items => ({ type: "array", items });
@@ -13,6 +13,8 @@ const stats = object({ total: count, matched: count, unmatched: count, conflicts
 const shopSchema = object({
   id: uuid, name: text, marketplace: text, is_active: flag,
   state: { ...text, enum: ["notSynced", "syncing", "ready", "error", "unsupported"] },
+  coverage: nullable(object({ total: count, listed: nullable(count), missing: nullable(count),
+    unknown: count, unresolvedSkus: nullable(count) })),
   lastSync: stamps, stats: nullable(stats), message: nullable(text),
 });
 const candidate = { perfumeId: nullable(bigint), perfumeName: nullable(text), brandId: nullable(uuid), brandName: nullable(text) };
@@ -50,14 +52,15 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
 
   registerRefresh?.(refreshComparisons);
 
-  function summary(shop) {
+  function summary(shop, coverage = null, comparison) {
     const data = snapshots.get(shop.id);
     const supported = shop.marketplace.toLowerCase() === "ozon";
     return {
       id: shop.id, name: shop.name, marketplace: shop.marketplace, is_active: shop.is_active,
       state: supported ? data?.state ?? "notSynced" : "unsupported",
+      coverage,
       lastSync: data?.lastSync ?? null,
-      stats: data?.state === "ready" ? data.comparison.stats : null,
+      stats: data?.state === "ready" ? (comparison ?? data.comparison).stats : null,
       message: supported ? data?.message ?? null : "No marketplace reader is configured for this shop.",
     };
   }
@@ -102,7 +105,18 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
 
   route("GET", "/marketplaces/shops", "List marketplace shop synchronization status", {
     response: { 200: array(shopSchema) },
-  }, async () => (await readShops(db)).map(summary));
+  }, async () => {
+    const shops = await readShops(db);
+    const ready = shops.some(shop => snapshots.get(shop.id)?.state === "ready");
+    const catalog = ready ? await readComparisonCatalog(db) : null;
+    const assortment = referenceAssortment(catalog ? catalog[1] : await readActiveIds(db));
+    return shops.map(shop => {
+      const entry = snapshots.get(shop.id);
+      const comparison = catalog && entry?.state === "ready"
+        ? compareProducts(shop.id, entry.products, ...catalog, null) : null;
+      return summary(shop, fragranceCoverage(assortment, comparison?.rows), comparison);
+    });
+  });
 
   route("POST", "/marketplaces/sync", "Queue read-only marketplace synchronization", {
     description: "Queues one shop or all Ozon shops. Poll the shop list for completion. Counts are published only after fetching every product page and checking product archive status.",
@@ -112,7 +126,7 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     const targets = body.shopId ? shops.filter(s => s.id === body.shopId) : shops;
     if (!targets.length && body.shopId) return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Shop not found." });
     for (const shop of targets) start(shop);
-    return reply.code(202).send(shops.map(summary));
+    return reply.code(202).send(shops.map(shop => summary(shop)));
   });
 
   const params = object({ shopId: uuid });

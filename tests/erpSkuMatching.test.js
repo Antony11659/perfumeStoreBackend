@@ -6,7 +6,7 @@ import { requireErpStaff } from "../src/modules/erp/erpAuth.js";
 import { erpBearer } from "../src/modules/erp/erpRoutes.js";
 import erpSkuRoutes from "../src/modules/erp/erpSkuRoutes.js";
 import erpMatchingRoutes from "../src/modules/erp/erpMatchingRoutes.js";
-import { compareProducts, fetchNonArchivedProducts, suggestMatch } from "../src/modules/erp/skuMatchingService.js";
+import { fragranceCoverage, referenceAssortment, compareProducts, fetchNonArchivedProducts, suggestMatch } from "../src/modules/erp/skuMatchingService.js";
 
 const shop = { id: "aaaaaaaa-0000-4000-8000-000000000001", name: "Test shop", marketplace: "Ozon", code: "fixture", is_active: true };
 const other = "aaaaaaaa-0000-4000-8000-000000000002";
@@ -307,4 +307,18 @@ test("staff protects all routes and batch replay does not overwrite changed or c
   assert.equal(afterArchive.items.find(item => item.sku === "123").status, "matched");
   assert.ok(afterArchive.items.filter(item => item.status === "unmatched").every(item => item.suggestion.perfumeId === null));
   assert.equal(app.swagger().paths["/erp/marketplaces/shops/{shopId}/mappings/batch"].post.security[0].erpBearer.length, 0);
+});
+
+test("coverage separates unique listings, uncertain identities and confirmed gaps", () => {
+  const assortment = referenceAssortment([perfume, { ...perfume, id: "2" }, { ...perfume, id: "3" },
+    { ...perfume, id: "4", is_archived: true }]);
+  const row = (perfumeId, extra) => ({ status: "matched", mapping: { perfumeId, volumeMl: 10 }, ...extra });
+  const rows = [row(perfume.id), row(perfume.id), row("4"), row("2", { status: "ambiguous" }),
+    row("3", { removedFromSale: true }), row("3", { ignored: true })];
+  assert.deepEqual(fragranceCoverage(assortment, rows), { total: 3, listed: 1, missing: 1, unknown: 1, unresolvedSkus: 1 });
+  assert.equal(fragranceCoverage(assortment, [...rows, { status: "unmatched" }]).unknown, 2);
+  assert.equal(fragranceCoverage(assortment, [...rows, row("2")]).unknown, 0);
+  assert.equal(fragranceCoverage(assortment, [row("2", { mapping: { perfumeId: "2", volumeMl: 99 } })]).listed, 0);
+  assert.equal(fragranceCoverage(assortment, null).missing, null);
+  assert.equal(fragranceCoverage(assortment, []).missing, 3);
 });

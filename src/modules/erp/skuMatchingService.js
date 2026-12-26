@@ -208,6 +208,43 @@ export function compareProducts(shopId, products, mappings, perfumes, detached =
   };
 }
 
+// The initial reference assortment is shared by every Ozon shop.
+export function referenceAssortment(perfumes) {
+  return new Map(perfumes.filter(p => !p.is_archived).map(p => [p.id, p.variants]));
+}
+
+export function fragranceCoverage(assortment, rows) {
+  const total = assortment.size;
+  if (!rows) return { total, listed: null, missing: null, unknown: total, unresolvedSkus: null };
+  const listed = new Set();
+  const uncertain = new Set();
+  let unassigned = false;
+  let unresolvedSkus = 0;
+  for (const row of rows) {
+    if (row.removedFromSale || row.ignored) continue;
+    const mapping = row.mapping;
+    // A matched SKU for an archived master is outside this assortment.
+    if (row.status === "matched" && mapping && !assortment.has(mapping.perfumeId)) continue;
+    if (row.status === "matched" && assortment.get(mapping?.perfumeId)?.some(v => v.volume_ml === mapping.volumeMl)) {
+      listed.add(mapping.perfumeId);
+    } else {
+      unresolvedSkus++;
+      if (mapping && ["matched", "ambiguous", "inactive", "archived"].includes(row.status)) {
+        if (assortment.has(mapping.perfumeId)) uncertain.add(mapping.perfumeId);
+      } else {
+        unassigned = true;
+      }
+    }
+  }
+  // An unidentified listing could represent any otherwise absent fragrance.
+  const remaining = total - listed.size;
+  for (const id of listed) uncertain.delete(id);
+  const unknown = unassigned ? remaining : uncertain.size;
+  return { total, listed: listed.size, missing: remaining - unknown, unknown, unresolvedSkus };
+}
+
+export const readActiveIds = db => readPages(db, "perfumes", "id:id::text", true);
+
 export function readComparisonCatalog(db) {
   return Promise.all([
     readPages(db, "shop_products", "id,sku,shop_id,perfume_id:perfume_id::text,volume_ml,is_active,is_archived,shops(name),perfume_variants(perfumes(name))"),
