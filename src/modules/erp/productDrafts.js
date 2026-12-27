@@ -87,7 +87,7 @@ export async function prepareDrafts(db, shop, entry, perfumeId, volumes, descrip
   if (!brand?.label || !brand.name || !brand.dictionaryId || !template.categoryId || !template.typeId ||
       !template.currency || !template.dimensionUnit || !template.weightUnit || !template.shelfLifeDays ||
       !template.customs?.dictionaryId || !template.customs.code || !template.customs.name ||
-      typeof template.marking !== "boolean" || !template.vat || !template.barcodePolicy || !template.version) {
+      template.marking !== true || !template.vat || !template.barcodePolicy || !template.version) {
     return failure("Missing configuration", "The Motive template or brand mapping is incomplete.");
   }
   if (catalog[1].some(p => p.id !== perfumeId && normalize(p.name) === normalize(perfume.name))) {

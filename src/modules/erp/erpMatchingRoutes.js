@@ -1,3 +1,5 @@
+import { registerPublication } from "./ozonPublicationRoutes.js";
+import { registerStaging } from "./ozonStagingRoutes.js";
 import { prepareInfographics } from "./prepareInfographics.js";
 import { freshSnapshot, prepareDrafts, supportsDrafts } from "./productDrafts.js";
 import { createSkuMatcher } from "./skuSuggestions.js";
@@ -36,7 +38,7 @@ const batchRecord = object({ sku: skuText, perfume_id: bigint, volume_ml: volume
 const batchResult = object({ sku: skuText, status: { ...text, enum: ["registered", "alreadyRegistered", "conflict", "error"] },
   code: nullable(text), message: nullable(text), mappingId: nullable(uuid) });
 
-export default async function erpMatchingRoutes(fastify, { db, ozonFactory = createOzonClient, registerRefresh }) {
+export default async function erpMatchingRoutes(fastify, { db, ozonFactory = createOzonClient, registerRefresh, staging }) {
   const snapshots = new Map();
   let queue = Promise.resolve();
   let comparisonRevision = 0;
@@ -151,7 +153,7 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
   });
   const checks = array(object({ status: text, message: text }));
   const wireItem = object({
-    offer_id: text, name: text, description_category_id: count, type_id: count, price: text, currency_code: text,
+    offer_id: text, name: text, description_category_id: count, type_id: count, price: text, vat: text, currency_code: text,
     width: count, height: count, depth: count, dimension_unit: text, weight: count, weight_unit: text,
     primary_image: text, images: array(text),
     attributes: array(object({ complex_id: count, id: count,
@@ -174,10 +176,13 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     return result;
   });
 
+  registerPublication(route, { db, snapshots, staging });
+  if (staging) registerStaging(route, staging);
   let composing = false;
   route("POST", "/marketplaces/shops/:shopId/infographics", "Prepare private Motive review galleries", {
-    params, body: object({ perfumeId: bigint, volumes: { ...array(volume), minItems: 1, maxItems: 7, uniqueItems: true } }),
-  }, async ({ params, body }, reply) => {
+    params, body: object({ perfumeId: bigint, volumes: { ...array(volume), minItems: 1, maxItems: 7, uniqueItems: true },
+      previousJobId: uuid }, ["perfumeId", "volumes"]),
+  }, async ({ params, body, erpStaff }, reply) => {
     reply.header("Cache-Control", "private, no-store");
     if (composing) return reply.code(409).send({ code: "ERP_IMAGE_BUSY", message: "Image preparation in progress. Retry shortly." });
     composing = true;
@@ -191,6 +196,13 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
         return { publishable: false, errors: checked.issues.length ? checked.issues.map(i => i.message) : ["Refresh coverage and prepare again."] };
       const result = await prepareInfographics(db, checked.drafts);
       if (!current()) return { publishable: false, errors: ["Coverage changed. Prepare drafts again."] };
+      if (staging && result.variants.some(v => v.valid)) {
+        try {
+          result.staging = await staging.generate(result, erpStaff.id, body.previousJobId);
+        } catch {
+          result.warnings.push("Local temporary storage failed. Regenerate before staging.");
+        }
+      }
       return result;
     } finally { composing = false; }
   });

@@ -21,7 +21,7 @@ function errorSchema(description, code) {
   };
 }
 
-export default async function erpRoutes(fastify, { getUser, db, imageStudioRunner, imagePublisher }) {
+export default async function erpRoutes(fastify, { getUser, db, imageStudioRunner, imagePublisher, staging }) {
   fastify.decorateRequest("erpStaff", null);
   fastify.addHook("onRequest", requireErpStaff(getUser));
 
@@ -35,7 +35,7 @@ export default async function erpRoutes(fastify, { getUser, db, imageStudioRunne
     fastify.register(erpPerfumeArchiveRoutes, { db });
     fastify.register(erpVariantWriteRoutes, { db });
     let refreshMatching;
-    fastify.register(erpMatchingRoutes, { db, registerRefresh: refresh => { refreshMatching = refresh; } });
+    fastify.register(erpMatchingRoutes, { db, staging, registerRefresh: refresh => { refreshMatching = refresh; } });
     fastify.register(erpSkuRoutes, { db, onWrite: () => refreshMatching?.() });
   }
 

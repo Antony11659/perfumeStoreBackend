@@ -65,11 +65,12 @@ test("all seven template variants are preview only", async () => {
     assert.equal(d.offerId, "Test Name " + d.volumeMl + "ml");
     assert.equal(d.grouping, "Test Name");
     assert.equal(d.validation.publishable, false);
+    assert.equal(d.marking, true);
     assert.equal(d.barcode, undefined);
     assert.equal(d.vat, undefined);
     assert.equal(d.perfume.originalBrand, "Original");
     assert.deepEqual(d.attributes.map(a => a.value),
-      ["Унисекс Стойкие", "Test Name", String(d.volumeMl), "1800", "3303001000 — Духи", "false"]);
+      ["Унисекс Стойкие", "Test Name", String(d.volumeMl), "1800", "3303001000 — Духи", "true"]);
   }
 });
 
@@ -142,7 +143,9 @@ test("seven Ozon items use typed allowlisted fields and shared validated prose o
     assert.deepEqual(item.attributes[4].values, [{ dictionary_value_id: 971397736, value: "3303001000 - Духи." }]);
     assert.equal(item.attributes.at(-1).values[0].value, prose);
     assert.ok(preview.volumes[i].checks.some(c => c.status === "Missing" && c.message.includes("image")));
-    assert.doesNotMatch(JSON.stringify(item), /Original|barcode|vat|product_id|sku|primary_image/);
+    assert.equal(item.vat, "0");
+    assert.deepEqual(item.attributes[5].values, [{ value: "true" }]);
+    assert.doesNotMatch(JSON.stringify(item), /Original|barcode|product_id|sku|primary_image/);
   }
   assert.equal((await fixture()(targets, shop, prose + " Монталь")).drafts.length, 0);
 });

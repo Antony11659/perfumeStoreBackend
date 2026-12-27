@@ -2,7 +2,7 @@ export const motiveV1 = {
   shopCode: "motive", version: 1, categoryId: 17028988, typeId: 93397,
   currency: "RUB", dimensionUnit: "mm", weightUnit: "g",
   shelfLifeDays: 1800, customs: { code: "3303001000", name: "Духи", dictionaryId: 971397736 },
-  marking: false, vat: "No VAT", barcodePolicy: "Automatic Ozon assignment",
+  marking: true, vat: "No VAT", barcodePolicy: "Automatic Ozon assignment",
   genders: {
     U: { label: "унисекс", name: "Унисекс Стойкие", dictionaryId: 972992415 },
     M: { label: "мужские", name: "Мужские Стойкие", dictionaryId: 972992416 },

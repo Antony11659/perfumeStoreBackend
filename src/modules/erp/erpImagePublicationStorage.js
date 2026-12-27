@@ -1,7 +1,9 @@
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { stagingStorage } from "./stagingStorage.js";
 import { digest } from "./erpImageStudioRunner.js";
 
 export function createMasterStorage({ endpoint, bucket, region, accessKeyId, secretAccessKey }, fetcher = fetch) {
+  if (!endpoint) throw Error("Image storage requires ERP_IMAGE_S3_ENDPOINT.");
   const origin = new URL(endpoint);
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
   if (origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash ||
@@ -17,6 +19,7 @@ export function createMasterStorage({ endpoint, bucket, region, accessKeyId, sec
 
   return {
     url,
+    staging: stagingStorage(client, bucket, url, fetcher),
     async putAndVerify(key, body, sha) {
       try {
         await client.send(new PutObjectCommand({

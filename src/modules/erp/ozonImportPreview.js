@@ -7,6 +7,8 @@ const valid = message => check("Validated", message);
 const missing = message => check("Missing", message);
 export const blocks = c => !["Validated", "Configured"].includes(c.status);
 
+export const complianceCheck = "Verify regulatory applicability of shelf life, customs, marking, tax treatment, image rights and marketplace disclosures.";
+
 const types = { 85: "String", 8229: "String", 8205: "Integer", 22232: "String",
   23536: "Boolean", 9048: "String", 8163: "Decimal", 4191: "String" };
 
@@ -34,7 +36,7 @@ function categoryChecks({ schema, dictionaries }, draft) {
   else {
     for (const [id, type] of Object.entries(types)) {
       const field = schema.find(a => a.id === Number(id));
-      if (field?.type !== type || field.attribute_complex_id || Boolean(field.dictionary_id) !== (id in dictionaries))
+      if (field?.type !== type || ([85, 8205, 8229, 22232, 23536].includes(Number(id)) && field.is_required !== true) || field.attribute_complex_id || Boolean(field.dictionary_id) !== (id in dictionaries))
         checks.push(error("Check category definition for attribute " + id + "."));
     }
     for (const field of schema) {
@@ -69,7 +71,7 @@ export function imageFields(set) {
   if (!set) return { fields: {}, check: missing("Approved primary image required.") };
   const { primary, gallery } = set;
   const bad = { fields: {}, check: error("Check image approval, public access, format, size, dimensions and gallery order.") };
-  if (!primary || !Array.isArray(gallery) || gallery.length > 29) return bad;
+  if (!primary || !Array.isArray(gallery) || gallery.length > 49) return bad;
   const all = [primary, ...gallery];
   const urls = new Set();
   for (const image of all) {
@@ -90,6 +92,10 @@ function itemPreview(d, images, customs) {
   if (!d.offerId.trim() || [...d.offerId].length > 50 || [...d.title].length > 200 ||
       d.title.split(/\s+/).some(word => [...word].length > 27) || /[^.,!?;:]{151}|[<>]|\p{Extended_Pictographic}/u.test(d.title))
     checks.push(error("Review title or Offer ID against seller naming guidance (200 and 50 characters)."));
+  const marking = d.attributes.filter(a => a.id === 23536);
+  if (template.marking !== true || d.marking !== template.marking || marking.length !== 1 ||
+      marking[0].value !== String(template.marking) || marking[0].dictionaryId != null)
+    checks.push(error("Motive requires exactly one mandatory marking attribute 23536 with string value true."));
   const config = template.volumes[d.volumeMl];
   if (!config || !Object.entries(config).every(([k, v]) => Number.isSafeInteger(v) && v > 0 && d[k] === v) ||
       d.currency !== template.currency || d.dimensionUnit !== template.dimensionUnit || d.weightUnit !== template.weightUnit ||
@@ -101,7 +107,7 @@ function itemPreview(d, images, customs) {
   checks.push(media.check);
   const item = {
     offer_id: d.offerId, name: d.title, description_category_id: d.categoryId, type_id: d.typeId,
-    price: String(d.price), currency_code: d.currency, width: d.width, height: d.height, depth: d.depth,
+    price: String(d.price), vat: "0", currency_code: d.currency, width: d.width, height: d.height, depth: d.depth,
     dimension_unit: d.dimensionUnit, weight: d.weight, weight_unit: d.weightUnit, ...media.fields,
     attributes: d.attributes.map(a => ({
       complex_id: 0, id: a.id, values: [{
@@ -122,9 +128,8 @@ export async function buildImportPreview(client, drafts, imagesByVolume = new Ma
     check("Configured", "Motive v" + template.version + " · no VAT, automatic barcode, shelf life, customs and marking defaults."),
     valid("Active master, fresh coverage, eligible variants, grouping and active/archived offer checks."),
     ...categoryChecks(data, first), capacity(data.limits, drafts.length),
-    unknown("Verify no-VAT encoding and automatic barcode assignment. Both fields are omitted."),
-    unknown("Confirm import field requirements against the full API schema."),
-    unknown("Verify shelf life, customs, marking, tax treatment and mandatory disclosures."),
+    check("Configured", "VAT string 0. Barcode omitted until product identity is verified."),
+    unknown(complianceCheck),
   ];
   if (drafts.length > 100 || new Set(drafts.map(d => d.offerId)).size !== drafts.length ||
       drafts.some(d => d.grouping !== first.grouping || d.ozonBrand !== first.ozonBrand || d.description !== first.description))

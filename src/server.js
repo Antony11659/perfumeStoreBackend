@@ -1,4 +1,5 @@
 import { createImagePublisher } from "./modules/erp/erpImagePublication.js";
+import { createOzonStaging } from "./modules/erp/ozonStaging.js";
 import { createMasterStorage } from "./modules/erp/erpImagePublicationStorage.js";
 import { isAbsolute } from "node:path";
 import { createStudioRunner } from "./modules/erp/erpImageStudioRunner.js";
@@ -39,16 +40,19 @@ if (imageStudioEnabled && (!workerRoot || !isAbsolute(workerRoot))) {
 }
 
 const publicationEnabled = imageStudioEnabled && process.env.ERP_IMAGE_PUBLICATION_ENABLED === "true";
-const imagePublisher = publicationEnabled ? createImagePublisher({
-  db: supabase, workerRoot,
-  storage: createMasterStorage({
+const imageStorage = publicationEnabled ? createMasterStorage({
     endpoint: process.env.ERP_IMAGE_S3_ENDPOINT,
     bucket: process.env.ERP_IMAGE_S3_BUCKET,
     region: process.env.ERP_IMAGE_S3_REGION,
     accessKeyId: process.env.ERP_IMAGE_S3_ACCESS_KEY_ID,
     secretAccessKey: process.env.ERP_IMAGE_S3_SECRET_ACCESS_KEY,
-  }),
+  }) : undefined;
+const imagePublisher = publicationEnabled ? createImagePublisher({
+  db: supabase, workerRoot, storage: imageStorage,
 }) : undefined;
+
+const staging = process.env.NODE_ENV === "development"
+  ? await createOzonStaging({ storage: imageStorage?.staging }) : undefined;
 
 const fastify = Fastify({
   logger: true,
@@ -103,7 +107,19 @@ await fastify.register(swaggerUi, {
   routePrefix: "/documentation",
 });
 
+if (staging) {
+  const sweep = () => staging.sweep().catch(() => fastify.log.warn("Temporary staging cleanup unavailable."));
+  let timer;
+  fastify.addHook("onListen", async () => {
+    timer = setInterval(sweep, 15 * 60 * 1000);
+    timer.unref();
+    void sweep();
+  });
+  fastify.addHook("onClose", async () => clearInterval(timer));
+}
+
 await fastify.register(erpRoutes, {
+  staging,
   prefix: "/erp",
   getUser: (token) => supabase.auth.getUser(token),
   db: supabase,

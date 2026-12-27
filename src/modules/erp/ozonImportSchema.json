@@ -1,0 +1,200 @@
+{
+  "type": "object",
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "attributes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "complex_id": {
+                  "type": "integer"
+                },
+                "id": {
+                  "type": "integer"
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "dictionary_value_id": {
+                        "type": "integer"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "barcode": {
+            "type": "string"
+          },
+          "color_image": {
+            "type": "string"
+          },
+          "complex_attributes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "attributes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "complex_id": {
+                        "type": "integer"
+                      },
+                      "id": {
+                        "type": "integer"
+                      },
+                      "values": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "dictionary_value_id": {
+                              "type": "integer"
+                            },
+                            "value": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "currency_code": {
+            "type": "string"
+          },
+          "depth": {
+            "type": "integer"
+          },
+          "description_category_id": {
+            "type": "integer"
+          },
+          "new_description_category_id": {
+            "type": "integer"
+          },
+          "dimension_unit": {
+            "type": "string"
+          },
+          "geo_names": {
+            "type": "array",
+            "deprecated": true,
+            "items": {
+              "type": "string"
+            }
+          },
+          "height": {
+            "type": "integer"
+          },
+          "images": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "offer_id": {
+            "type": "string"
+          },
+          "old_price": {
+            "type": "string"
+          },
+          "pdf_list": {
+            "type": "array",
+            "items": {
+              "properties": {
+                "index": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "src_url": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "price": {
+            "type": "string"
+          },
+          "primary_image": {
+            "type": "string"
+          },
+          "promotions": {
+            "type": "array",
+            "items": {
+              "properties": {
+                "operation": {
+                  "type": "string",
+                  "default": "UNKNOWN",
+                  "enum": [
+                    "UNKNOWN",
+                    "ENABLE",
+                    "DISABLE"
+                  ]
+                },
+                "type": {
+                  "type": "string",
+                  "default": "REVIEWS_PROMO",
+                  "enum": [
+                    "REVIEWS_PROMO"
+                  ]
+                }
+              },
+              "type": "object"
+            }
+          },
+          "service_type": {
+            "type": "string",
+            "default": "IS_CODE_SERVICE",
+            "enum": [
+              "IS_CODE_SERVICE",
+              "IS_NO_CODE_SERVICE"
+            ]
+          },
+          "type_id": {
+            "type": "integer"
+          },
+          "vat": {
+            "type": "string"
+          },
+          "weight": {
+            "type": "integer"
+          },
+          "weight_unit": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "description_category_id",
+          "price",
+          "type_id",
+          "offer_id"
+        ]
+      }
+    }
+  }
+}
