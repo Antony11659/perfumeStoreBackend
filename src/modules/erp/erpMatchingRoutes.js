@@ -1,3 +1,4 @@
+import { prepareInfographics } from "./prepareInfographics.js";
 import { freshSnapshot, prepareDrafts, supportsDrafts } from "./productDrafts.js";
 import { createSkuMatcher } from "./skuSuggestions.js";
 import { createOzonClient } from "../ozon/ozonClient.js";
@@ -94,7 +95,7 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
         response: { ...standardErrors, ...schema.response },
       },
       async preValidation(request, reply) {
-        if (url.endsWith("/drafts") && (typeof request.body?.perfumeId !== "string" ||
+        if ((url.endsWith("/drafts") || url.endsWith("/infographics")) && (typeof request.body?.perfumeId !== "string" ||
             !Array.isArray(request.body.volumes) || !request.body.volumes.every(Number.isInteger))) {
           return reply.code(400).send({ code: "ERP_INVALID_VOLUMES", message: "Use a string perfume ID and integer volumes." });
         }
@@ -171,6 +172,27 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
       return { drafts: [], issues: [{ category: "Stale coverage", message: "Coverage changed. Refresh and try again." }] };
     }
     return result;
+  });
+
+  let composing = false;
+  route("POST", "/marketplaces/shops/:shopId/infographics", "Prepare private Motive review galleries", {
+    params, body: object({ perfumeId: bigint, volumes: { ...array(volume), minItems: 1, maxItems: 7, uniqueItems: true } }),
+  }, async ({ params, body }, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    if (composing) return reply.code(409).send({ code: "ERP_IMAGE_BUSY", message: "Image preparation in progress. Retry shortly." });
+    composing = true;
+    try {
+      const shop = (await readShops(db)).find(s => s.id === params.shopId);
+      if (!shop) return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Shop not found." });
+      const entry = snapshots.get(shop.id);
+      const checked = await prepareDrafts(db, shop, entry, body.perfumeId, body.volumes);
+      const current = () => entry === snapshots.get(shop.id) && freshSnapshot(entry);
+      if (checked.drafts.length !== body.volumes.length || !current())
+        return { publishable: false, errors: checked.issues.length ? checked.issues.map(i => i.message) : ["Refresh coverage and prepare again."] };
+      const result = await prepareInfographics(db, checked.drafts);
+      if (!current()) return { publishable: false, errors: ["Coverage changed. Prepare drafts again."] };
+      return result;
+    } finally { composing = false; }
   });
 
   route("GET", "/marketplaces/shops/:shopId/coverage", "Inspect fragrance and volume coverage", {
