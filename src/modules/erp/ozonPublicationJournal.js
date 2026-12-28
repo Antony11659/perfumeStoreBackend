@@ -2,7 +2,7 @@ import { mkdir, lstat, open, readFile, rename, link, unlink } from "node:fs/prom
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { checksum, galleryDigest, offer, validPilot } from "./ozonPilot.js";
+import { checksum, galleryDigest, pilotFor, validPilot } from "./ozonPilot.js";
 
 // The pilot has exactly one durable slot across staff, retries and staging job IDs.
 // Creating it with link() is atomic even when two backends race. Never clear a submission on timeout.
@@ -13,13 +13,14 @@ function immutableDigest(job) {
     galleryChecksum, payloadChecksum });
 }
 
-export function publicationJournal(root = join(homedir(), ".parfuma", "publication")) {
-  const path = join(root, "motive-27-10.json");
+export function publicationJournal(root = join(homedir(), ".parfuma", "publication"), volume = 10) {
+  const { offer } = pilotFor(volume);
+  const path = join(root, "motive-27-" + volume + ".json");
   async function load() {
     try {
       const job = JSON.parse(await readFile(path, "utf8"));
-      if (job.immutableChecksum !== immutableDigest(job) || job.offerId !== offer || !job.authorization?.confirmedAt ||
-          galleryDigest(job.stagingJobId, job.payload.items[0]) !== job.galleryChecksum || !validPilot(job.payload) || checksum(job.payload) !== job.payloadChecksum)
+      if (job.immutableChecksum !== immutableDigest(job) || job.volume !== volume || job.offerId !== offer || !job.authorization?.confirmedAt ||
+          galleryDigest(job.stagingJobId, job.payload.items[0], volume) !== job.galleryChecksum || !validPilot(job.payload, volume) || checksum(job.payload) !== job.payloadChecksum)
         throw Error("Publication journal integrity check failed.");
       return job;
     } catch (e) {

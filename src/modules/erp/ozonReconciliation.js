@@ -27,7 +27,7 @@ export function differences(item, product, details) {
     const actual = rows[0]?.values?.[0];
     if (rows.length !== 1 || rows[0].values?.length !== 1 || (rows[0].complex_id ?? 0) !== 0 ||
         (actual?.dictionary_value_id ?? 0) !== (expected.dictionary_value_id ?? 0) ||
-        (id === 8163 ? !/^10(?:\.0+)?$/.test(actual?.value) : actual?.value !== expected.value))
+        (id === 8163 ? !(expected.value === "5.1" ? /^5\.10*$/ : /^10(?:\.0+)?$/).test(actual?.value) : actual?.value !== expected.value))
       issues.push("attribute " + id);
   }
   return issues;

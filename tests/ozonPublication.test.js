@@ -1,3 +1,5 @@
+import { fiveOffer, fiveGtin, fiveDescription, extraMethods, registration, certificateId } from "../src/modules/erp/ozonFivePilot.js";
+import { pilotFor } from "../src/modules/erp/ozonPilot.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
@@ -25,7 +27,11 @@ const db = { from(table) {
     range: async () => ({ data: { perfumes: [perfume], shops: [shop] }[table] ?? [] }) };
 } };
 
-async function fixture(t, options = {}) {
+async function fixture(t, options = {}, request = input) {
+  const input = request;
+  const { approved, offer } = pilotFor(input.volume);
+  const five = input.volume === 5;
+  let marked = false, bound = false;
   const root = await mkdtemp(join(tmpdir(), "pilot-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const log = [];
@@ -36,11 +42,11 @@ async function fixture(t, options = {}) {
     assert.equal(id, input.stagingJobId);
     assert.deepEqual(scope, { owner: "staff", shopId: shop.id, perfumeId: "27" });
     return { jobId: id, ...scope, expiresAt: new Date(Date.now()+3600000).toISOString(), status, templateVersion: 1, sourceSha256: tracedMaster,
-      galleries: [{ volume: 10, images: images.map(f => ({ ...f, publicVerified: status === "staged" })) }] };
+      galleries: [{ volume: input.volume, images: images.map(f => ({ ...f, publicVerified: status === "staged" })) }] };
   }
   const staging = { inspect, reserve: inspect, stage() { log.push("stage"); status = "staged"; },
     status: () => ({ status }), record(id, scope, event) {
-      if (event.status === "import_verified") assert.deepEqual(event.verifiedByVolume[10], approved);
+      if (event.status === "import_verified") assert.deepEqual(event.verifiedByVolume[input.volume], approved);
       status = event.status;
     },
     cleanup() {
@@ -51,7 +57,26 @@ async function fixture(t, options = {}) {
       return true;
     } };
   const client = { async post(path, body) {
-    if (path === "/v1/roles") return { roles: [{ methods: ["/v3/product/import", "/v1/product/import/info",
+    if (five && path === extraMethods[2]) return { result: { certificate_id: certificateId,
+      certificate_number: registration, status_code: "approved", type_code: "declaration",
+      issue_date: "2020-01-01", expire_date: "2099-01-01" } };
+    if (five && path === extraMethods[0]) return { response: [{ sku: body.skus[0], gtins: marked ? [{ gtin: fiveGtin }] : [] }] };
+    if (five && path === extraMethods[1]) {
+      assert.deepEqual(body.sku_gtin_pairs, [{ sku: 456, gtin: fiveGtin }]);
+      log.push("mark");
+      marked = true;
+      return {};
+    }
+    if (five && path === extraMethods[3]) {
+      assert.deepEqual(body, { certificate_id: certificateId, skus: ["456"] });
+      log.push("bind");
+      if (options.bindingTimeout) throw Error("timeout");
+      bound = true;
+      return {};
+    }
+    if (five && path === extraMethods[4]) return { total: Number(bound),
+      products: bound ? [{ sku: 456, offer_id: fiveOffer, status: "approved" }] : [] };
+    if (path === "/v1/roles") return { roles: [{ methods: [...(five ? extraMethods : []),"/v3/product/import", "/v1/product/import/info",
       "/v3/product/info/list", "/v4/product/info/attributes", "/v1/barcode/generate", "/v4/product/info/limit"] }] };
     if (path.endsWith("/tree")) return { result: [{ disabled: false, children: [{ disabled: false,
       description_category_id: 17028988, children: [{ disabled: false, type_id: 93397 }] }] }] };
@@ -105,13 +130,45 @@ async function fixture(t, options = {}) {
       if (options.cdnFail) throw Error();
       return approved.map(source => ({ source }));
     } };
-  const api = createPublication(deps);
+  if (five) {
+    const source = "4f67992a-480f-4e95-947e-8f981fbae9db";
+    deps.snapshots.set(source, { client: { post: async (path, body) => {
+      if (path === extraMethods[2]) {
+        const { result } = await client.post(path, body);
+        return { result: { ...result, certificate_id: options.sourceCertificate ?? 6329510 } };
+      }
+      if (path === extraMethods[4]) {
+        assert.equal(body.certificate_id, 6329510);
+        return { total: 2, products: body.last_id === 123
+          ? [{ sku: 3169689806, offer_id: "Fruits Of The Musk 5ml", status: options.sourceStatus ?? "approved" }]
+          : [{ sku: 123 }] };
+      }
+      return path.endsWith("/attributes")
+      ? { result: [{ sku: 3169689806, offer_id: "Fruits Of The Musk 5ml", attributes: [{ id: 8163, values: [{ value: "5.1" }] }] }] }
+      : ({ response: [{ sku: 3169689806, gtins: [{ gtin: fiveGtin }] }] });
+    } } });
+    deps.db = { from(table) {
+      const q = db.from(table);
+      if (table === "perfumes") q.range = async () => ({ data: [{ ...perfume, variants: [{ volume_ml: 5 }] }] });
+      if (table === "shop_products") q.maybeSingle = async () => ({ data: { perfume_id: 27, volume_ml: 5 } });
+      if (table === "product_gtins") q.maybeSingle = async () => ({ data: { gtin: fiveGtin, source_shop_id: source,
+        source_sku: "3169689806", source_offer_id: "Fruits Of The Musk 5ml", verification_status: "source_matched",
+        perfume_variants: { perfume_id: 27, volume_ml: 5 } } });
+      return q;
+    } };
+  }
+  const api = createPublication(deps, input.volume);
   const review = await api.preflight(input);
   const reviewed = { ...input, checksum: review.checksum, galleryChecksum: review.galleryChecksum };
   const prepare = { ...reviewed, complianceConfirmed: true, evidence: Object.fromEntries(reviews.map(k => [k, "fixture only"])) };
-  const approve = async () => ({ ...reviewed, confirmation, ticket: (await api.prepare(prepare)).ticket });
+  if (five) {
+    prepare.evidence.disclosures = registration;
+    prepare.evidence.marking = fiveGtin;
+    prepare.declarationCoversFive = true;
+  }
+  const approve = async () => ({ ...reviewed, confirmation: five ? confirmation.replace("10 ml","5 ml") : confirmation, ticket: (await api.prepare(prepare)).ticket });
   return { api, deps, log, review, images, prepare, approve, publish: async () => api.publish(await approve()),
-    restart: job => createPublication(deps).resume(input, job.jobId) };
+    restart: job => createPublication(deps, input.volume).resume(input, job.jobId) };
 }
 
 test("read-only pilot schema, exact gallery, VAT, permissions and closed gates", async t => {
@@ -152,7 +209,8 @@ test("all publication routes require staff", async () => {
   const routes = [];
   registerPublication((...args) => routes.push(args), {});
   assert.deepEqual(routes.map(r => [r[0],r[1].split("/").pop()]), [["GET","publication"],["POST","preflight"],
-    ["POST","prepare"],["POST","submit"],["POST","recover"]]);
+    ["POST","prepare"],["POST","submit"],["POST","recover"],
+    ["GET","5ml"],["POST","preflight"],["POST","prepare"],["POST","submit"],["POST","recover"]]);
   for (const route of routes) {
     await route.at(-1)({}, { header() {}, code(n) { assert.equal(n,403); return { send() {} }; } });
   }
@@ -353,4 +411,33 @@ test("shared authorization cannot create two simultaneous imports", async t => {
   const attempts = await Promise.allSettled([f.api.publish(input), f.api.publish(input)]);
   assert.deepEqual(attempts.map(a => a.status), ["fulfilled", "rejected"]);
   assert.equal(f.log.filter(v => v === "import").length, 1);
+});
+
+test("5 ml pilot requires declaration review and verifies separate marking and binding before cleanup", async t => {
+  const f = await fixture(t, {}, { ...input, volume: 5, description: fiveDescription });
+  assert.equal(f.review.canPrepare, true, f.review.blockers.join(" "));
+  assert.equal(validPilot(f.review.payload, 5), true);
+  assert.equal(validPilot(f.review.payload), false);
+  await assert.rejects(f.api.prepare({ ...f.prepare, declarationCoversFive: false }), /declaration/);
+  const job = await f.publish();
+  assert.equal(job.state, "completed", job.errors.join(" "));
+  assert.equal(job.bindingStatus, "approved");
+  assert.equal(job.gtin, fiveGtin);
+  assert.deepEqual(f.log.slice(-3), ["mark","bind","cleanup"]);
+  assert.equal((await f.restart(job)).state, "completed");
+});
+
+test("uncertain certificate binding retains images and does not repeat writes", async t => {
+  const f = await fixture(t, { bindingTimeout: true }, { ...input, volume: 5, description: fiveDescription });
+  const job = await f.publish();
+  assert.equal((await f.restart(job)).state, "verifying");
+  assert.deepEqual(f.log.filter(x => ["import","mark","bind","cleanup"].includes(x)), ["import","mark","bind"]);
+});
+
+test("5 ml preflight rejects swapped certificate IDs and unapproved source associations", async t => {
+  for (const options of [{ sourceCertificate: 6350944 }, { sourceStatus: "declined" }]) {
+    const f = await fixture(t, options, { ...input, volume: 5, description: fiveDescription });
+    assert.equal(f.review.canPrepare, false);
+    assert.deepEqual(f.log, []);
+  }
 });

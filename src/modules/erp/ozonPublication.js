@@ -1,6 +1,7 @@
+import { reconcileFive, registration, fiveGtin, certificateId } from "./ozonFivePilot.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { checksum, approved, galleryUrls, inPilot, offer, pilotPreflight, scopeFor } from "./ozonPilot.js";
+import { checksum, pilotFor, galleryUrls, inPilot, pilotPreflight, scopeFor } from "./ozonPilot.js";
 import { complianceCheck } from "./ozonImportPreview.js";
 import { publicationJournal } from "./ozonPublicationJournal.js";
 import { differences, identifier, verifyGallery } from "./ozonReconciliation.js";
@@ -12,11 +13,11 @@ export const reviews = ["vat", "shelfLife", "customs", "marking", "disclosures",
 export class PublicationError extends Error {
   constructor(message, status = 409) { super(message); this.status = status; }
 }
-const binding = input => checksum({ ...scopeFor(input), volume: input.volume, offerId: offer, price: "6888",
+const binding = input => checksum({ ...scopeFor(input), volume: input.volume, offerId: pilotFor(input.volume).offer, price: "6888",
   stagingJobId: input.stagingJobId, payload: input.checksum, gallery: input.galleryChecksum, description: input.description });
 
-const owned = (job, input) => inPilot(input) && job?.owner === input.staff.id && job.shopId === input.shopId &&
-  job.perfumeId === "27" && job.volume === 10;
+const owned = (job, input, volume) => inPilot(input, volume) && job?.owner === input.staff.id && job.shopId === input.shopId &&
+  job.perfumeId === "27" && job.volume === volume;
 const summary = job => {
   const { owner, payload, authorization, immutableChecksum, ...safe } = job;
   return safe;
@@ -36,14 +37,16 @@ async function exclusive(action) {
   try { return await action(); } finally { busy = false; }
 }
 
-export function createPublication(deps) {
+export function createPublication(deps, volume = 10) {
+  const { offer, approved } = pilotFor(volume);
+  const phrase = confirmation.replace("10 ml", volume + " ml");
   const { staging, snapshots, db, root, env = process.env, wait = sleep, fetchImage, verifyImages = verifyGallery } = deps;
-  const journal = publicationJournal(root);
+  const journal = publicationJournal(root, volume);
   // One short-lived review for this single pilot. Restart invalidates unsubmitted reviews.
   let pending;
   function access(input) {
     const errors = [];
-    if (!inPilot(input)) errors.push("Only Motive Parfuma, perfume 27, 10 ml is allowed.");
+    if (!inPilot(input, volume)) errors.push("Only Motive Parfuma, perfume 27, " + volume + " ml is allowed.");
     if (env.ERP_OZON_PRODUCT_PUBLICATION_ENABLED !== "true") errors.push("Publication disabled on the server.");
     if (!env.ERP_OZON_PILOT_OWNER_ID || env.ERP_OZON_PILOT_OWNER_ID !== input.staff?.id)
       errors.push("The designated pilot owner account is required.");
@@ -55,12 +58,12 @@ export function createPublication(deps) {
   }
   async function status(input) {
     const job = await journal.load();
-    return owned(job, input) ? { ...summary(job), canResume: !access(input).length } : null;
+    return owned(job, input, volume) ? { ...summary(job), canResume: !access(input).length } : null;
   }
 
   async function inspect(input) {
     let result;
-    try { result = await pilotPreflight(deps, input); }
+    try { result = await pilotPreflight(deps, input, volume); }
     catch (error) {
       const known = /^Marketplace (rate limit reached|retrieval failed|returned|pagination|product|archive|offer)/;
       throw new PublicationError(known.test(error.message) ? error.message :
@@ -100,6 +103,10 @@ export function createPublication(deps) {
         throw new PublicationError("Record a compliance decision or evidence for " + key + ".");
       evidence[key] = value.trim();
     }
+    if (volume === 5 && (!evidence.marking.includes(fiveGtin) ||
+        !evidence.disclosures.includes(registration) || input.declarationCoversFive !== true))
+      throw new PublicationError("Confirm the exact declaration scope for 5 ml and record its number and GTIN.");
+    if (volume === 5) evidence.declarationCoversFive = true;
     if (input.complianceConfirmed !== true) throw new PublicationError(complianceCheck);
     const plan = await validate(input, input);
     let stagingStatus;
@@ -117,7 +124,7 @@ export function createPublication(deps) {
     const ticket = randomUUID();
     pending = { ticket, expires, binding: binding(input), evidence, reviewedAt: new Date().toISOString() };
     return { ...result, canPrepare: false, stagingStatus, ticket, expiresAt: new Date(expires).toISOString(),
-      confirmation, blockers: ["Waiting for final owner confirmation."] };
+      confirmation: phrase, blockers: ["Waiting for final owner confirmation."] };
   }
   async function update(job, state, ...errors) {
     Object.assign(job, { state, errors, updatedAt: new Date().toISOString() });
@@ -143,7 +150,7 @@ export function createPublication(deps) {
     const review = pending;
     if (!review || input.ticket !== review.ticket) throw new PublicationError("Review missing or consumed. Prepare again.");
     pending = null; // consume before any asynchronous work, including revalidation
-    if (Date.now() >= review.expires || review.binding !== binding(input) || input.confirmation !== confirmation)
+    if (Date.now() >= review.expires || review.binding !== binding(input) || input.confirmation !== phrase)
       throw new PublicationError("Confirmation expired or changed. Prepare again.");
     const scope = scopeFor(input);
     const id = input.stagingJobId;
@@ -153,8 +160,8 @@ export function createPublication(deps) {
       throw new PublicationError("Public verification or synchronization changed. Repeat preflight.");
     const reviewedChecksum = final.checksum;
     const authorization = { binding: review.binding, evidence: review.evidence, reviewedAt: review.reviewedAt,
-      confirmedAt: new Date().toISOString(), confirmation, ticketHash: checksum(review.ticket) };
-    const job = { ...scope, authorization, galleryChecksum: final.galleryChecksum, volume: 10, offerId: offer, jobId: randomUUID(), stagingJobId: id,
+      confirmedAt: new Date().toISOString(), confirmation: phrase, ticketHash: checksum(review.ticket) };
+    const job = { ...scope, authorization, galleryChecksum: final.galleryChecksum, volume, offerId: offer, jobId: randomUUID(), stagingJobId: id,
       createdAt: new Date().toISOString(), payload: final.payload, payloadChecksum: reviewedChecksum,
       state: "prepared", taskId: null, productId: null, sku: null, barcode: "unchecked", gallery: "unchecked",
       moderation: "unchecked", cleanup: "retained", errors: [] };
@@ -163,7 +170,7 @@ export function createPublication(deps) {
       const reservation = await staging.reserve(id, scope);
       const item = job.payload.items[0];
       if (reservation.shopId !== scope.shopId || reservation.perfumeId !== "27" ||
-          galleryUrls(reservation, id).some((url,i) => url !== [item.primary_image,...item.images][i]) ||
+          galleryUrls(reservation, id, volume).some((url,i) => url !== [item.primary_image,...item.images][i]) ||
           !reservation.galleries[0].images.every(f => f.publicVerified === true))
         throw Error("Reservation mismatch.");
       job.reservedAt = new Date().toISOString();
@@ -187,7 +194,8 @@ export function createPublication(deps) {
   async function cleanup(job, input) {
     const scope = scopeFor(input);
     const id = job.stagingJobId;
-    if (!job.taskId || !job.productId || !job.sku || !job.created || job.validation !== "success" ||
+    if ((volume === 5 && (job.gtin !== fiveGtin || job.certificateId !== certificateId || job.bindingStatus !== "approved")) ||
+        !job.taskId || !job.productId || !job.sku || !job.created || job.validation !== "success" ||
         job.moderation !== "approved" || job.barcode !== "verified" || job.gallery !== "verified" ||
         job.evidence?.length !== approved.length || approved.some((sha, i) => job.evidence[i]?.source !== sha))
       return update(job, "failed", "Missing verification evidence. Retain the reserved gallery.");
@@ -198,7 +206,7 @@ export function createPublication(deps) {
       if (!["import_processing","import_verified","cleanup_pending","cleaned"].includes(status)) throw Error();
       if (status === "import_processing") await staging.record(id, scope, { status: "import_verified",
         taskId: job.taskId, importSucceeded: true, retryPossible: false,
-        verifiedByVolume: { 10: job.evidence.map(e => e.source) } });
+        verifiedByVolume: { [volume]: job.evidence.map(e => e.source) } });
       if (status !== "cleaned" && !await staging.cleanup(id)) throw Error();
       if ((await staging.status(id, scope)).status !== "cleaned") throw Error();
       job.cleanup = "verified";
@@ -227,6 +235,10 @@ export function createPublication(deps) {
     if (product.errors?.length || statuses.status_failed || /fail|declin|reject|error|denied/i.test(job.moderation + " " + job.validation))
       return update(job, "failed", "Moderation or validation failed. Review in Ozon.");
     if (!job.created || job.validation !== "success") return update(job, "verifying", "Awaiting creation and validation.");
+    if (volume === 5) {
+      if (access(input).length || !job.authorization?.evidence?.declarationCoversFive || job.sku === "6805728412" || job.productId === "7507437754")
+        return update(job, "failed", "Documentation authorization or SKU mismatch.");
+    }
     const codes = product.barcodes;
     if (!Array.isArray(codes) || codes.some(c => typeof c !== "string" || !/^[A-Za-z0-9._-]{4,64}$/.test(c)))
       return update(job, "failed", "Malformed barcode data.");
@@ -247,6 +259,12 @@ export function createPublication(deps) {
       return update(job, "failed", "Previously verified barcode disappeared.");
     job.barcode = "verified";
     job.barcodes = codes;
+    // Ozon may expose the barcode before the new SKU appears in marking readback.
+    if (volume === 5) {
+      const ready = await reconcileFive(job, (path, body) => post(client, path, body),
+        () => update(job, "verifying"));
+      if (!ready) return update(job, "verifying", "Review GTIN and declaration association. Retain gallery.");
+    }
     await update(job, "verifying");
     try {
       job.evidence = await verifyImages(product, approved,
@@ -302,7 +320,7 @@ export function createPublication(deps) {
     guard(input);
     const job = await journal.load();
     const client = snapshots.get(input.shopId)?.client;
-    if (!owned(job,input) || job.jobId !== jobId || !client ||
+    if (!owned(job,input,volume) || job.jobId !== jobId || !client ||
         !(await readShops(db)).some(s => s.id === job.shopId && supportsDrafts(s)))
       throw new PublicationError("Refresh Motive as the original staff owner.");
     return advance(job, input, client);

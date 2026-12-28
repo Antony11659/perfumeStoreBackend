@@ -32,3 +32,21 @@ Server code receives the same staging service as the ERP routes. Use `scope = { 
 ## Ozon requirements
 
 The [Seller API](https://docs.ozon.ru/api/seller/en/?__rr=1) documents POST /v3/product/import for up to 100 products, the task_id result and /v1/product/import/info for status. Use public direct JPG/PNG links, one primary_image and at most 29 additional images in display order. [Image requirements](https://docs.ozon.ru/global/en/products/requirements/media/image-requirements/) also cover size, content and direct downloads. The existing ERP import preview validates image metadata, separate approval and HTTPS URLs. This stage never calls import, update or status methods. Anonymous verification does not establish that Ozon fetched, accepted or retained a gallery.
+
+## Stage 7.1 · Motive 5 ml
+
+The only additional pilot is Motive Parfuma, perfume 27, variant 185. Internal filling and SKU matching use 5 ml. The reviewed import sends 5.1 in attribute 8163. The existing 10 ml pilot retains its own journal and endpoints. Publication requires the explicit enable flag and the designated owner. No bulk import route is enabled.
+
+### Registry
+
+The applied schema is recorded in `supabase/migrations/20261228111625_create_product_gtins.sql`. GTINs are text. The service role can select and insert. Keep conflicting records for explicit review.
+
+`node scripts/syncRaspivGtins.mjs` reads Raspiv and Supabase and reports classifications. Review before using the explicit `--insert` option, which inserts new source matches only. Source matches use the Seller marking field, checksum, mapped SKU and exact standard volume or its .1 equivalent. An Ozon barcode is a separate identifier. An existing registry row is never overwritten. Keep reports outside Git.
+
+### Checks and recovery
+
+Refresh both shop snapshots. Preflight checks both account-specific certificates for the exact shared registration and confirms the Raspiv 5 ml association. Keep the approved fragrance description separate from declaration evidence. The owner reviews the four-image gallery and confirms scope, production date, image rights and compliance.
+
+After import, recover by the original job ID. Never resubmit an uncertain import. The journal records barcode generation, GTIN addition and certificate binding attempts before transmission. If the marking index lags, an approved binding and a complete conflict-free marking scan are required before adding a GTIN to an absent SKU. Require exact readback, approved moderation and all four CDN images before removing staging objects. Preserve the journal outside Git.
+
+The live pilot's internal SKU link was inserted separately after product identity verification. Verify the shop, SKU, perfume and internal volume in shop_products independently of journal completion.
