@@ -127,7 +127,7 @@ test("designer aliases, disguised names and forbidden content", () => {
   for (const alias of ["Montale", "moN ta-le", "МОНТАЛЬ", "Монтале", "Mоntаle", "Louis Vuitton", "Луи Виттон"]) {
     assert.equal(hasDesigner(alias, ["Montale"]), true, alias);
   }
-  for (const phrase of ["100 мл", "нотки жасмина", "распив", "Цена", "бесплатная доставка", "подарок", "Стойкий", "оригинал", "жасмин", "Сделано во Франции", "Безопасно"]) {
+  for (const phrase of ["декларация", "НДС", "таможня", "GTIN", "Дата Матрикс", "100 мл", "нотки жасмина", "распив", "Цена", "бесплатная доставка", "подарок", "Стойкий", "оригинал", "жасмин", "Сделано во Франции", "Безопасно"]) {
     assert.ok(validateDescription(text + " " + phrase, perfume, ["Montale"]).length, phrase);
   }
 });

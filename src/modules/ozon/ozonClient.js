@@ -33,7 +33,7 @@ const shops = {
     }
   
     return {
-      post: async (path, body, { signal, redirect } = {}) => {
+      post: async (path, body, { signal, redirect, onRetryAfter } = {}) => {
         const response = await fetch(
           `https://api-seller.ozon.ru${path}`,
           {
@@ -51,12 +51,16 @@ const shops = {
           }
         );
   
+        onRetryAfter?.(response.headers?.get?.("retry-after"));
         if (!response.ok) {
           const errorBody = await response.text();
         
-          throw new Error(
+          const error = new Error(
             `Ozon API error for shop "${shopName}" ${response.status}: ${errorBody}`
           );
+          error.status = response.status;
+          error.retryAfter = response.headers?.get?.("retry-after");
+          throw error;
         }
   
         return response.json();

@@ -1,7 +1,10 @@
+import { publicationHistory } from "./ozonPublicationJournal.js";
+import { motiveId } from "./ozonPilot.js";
+import { reconcilePublicationSkus } from "./ozonPublication.js";
 import { registerPublication } from "./ozonPublicationRoutes.js";
 import { registerStaging } from "./ozonStagingRoutes.js";
 import { prepareInfographics } from "./prepareInfographics.js";
-import { freshSnapshot, prepareDrafts, supportsDrafts } from "./productDrafts.js";
+import { awaitingPublicationSku, freshSnapshot, prepareDrafts, supportsDrafts, publicationCoverage } from "./productDrafts.js";
 import { createSkuMatcher } from "./skuSuggestions.js";
 import { createOzonClient } from "../ozon/ozonClient.js";
 import { bigint, createSku, errorSchema, maxId, object, skuFailure, skuText, standardErrors, text, uuid, volume } from "./erpSkuRoutes.js";
@@ -71,17 +74,29 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     };
   }
 
-  function start(shop) {
+  function start(shop, staff) {
     const previous = snapshots.get(shop.id);
     if (shop.marketplace.toLowerCase() !== "ozon" || previous?.state === "syncing") return;
     const entry = { state: "syncing", lastSync: previous?.lastSync ?? null };
+    if (shop.id === motiveId) {
+      entry.publications = () => publicationHistory().catch(() => []);
+      entry.reconcile = async (products, catalog, jobs, actor) => {
+        if (snapshots.get(shop.id) !== entry || !jobs.length) return false;
+        return reconcilePublicationSkus({ db, log: fastify.log }, shop, actor, entry.client, products, catalog, jobs);
+      };
+    }
     snapshots.set(shop.id, entry);
     queue = queue.then(async () => {
       try {
         let client;
         try { client = ozonFactory(shop.code); } catch { throw new Error("Marketplace credentials are unavailable for this shop."); }
-        const products = await fetchNonArchivedProducts(client, undefined, shop.code);
-        const { stats } = await readComparison(db, shop.id, products);
+        const jobs = await entry.publications?.();
+        const products = await fetchNonArchivedProducts(client, undefined, shop.code, undefined, awaitingPublicationSku(shop.id, jobs));
+        entry.client = client;
+        let catalog = await readComparisonCatalog(db);
+        if (jobs?.length && await entry.reconcile(products, catalog, jobs, staff))
+          catalog = await readComparisonCatalog(db);
+        const { stats } = compareProducts(shop.id, products, ...catalog, null);
         Object.assign(entry, { state: "ready", lastSync: new Date().toISOString(), products, comparison: { stats }, client });
       } catch (error) {
         const safe = /^(Marketplace |Internal catalog data )/.test(error.message);
@@ -120,22 +135,24 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     const ready = shops.some(shop => snapshots.get(shop.id)?.state === "ready");
     const catalog = ready ? await readComparisonCatalog(db) : null;
     const assortment = referenceAssortment(catalog ? catalog[1] : await readActiveIds(db));
+    const jobs = await snapshots.get(motiveId)?.publications?.();
     return shops.map(shop => {
       const entry = snapshots.get(shop.id);
       const comparison = catalog && entry?.state === "ready"
         ? compareProducts(shop.id, entry.products, ...catalog, null) : null;
-      return summary(shop, fragranceCoverage(assortment, comparison?.rows), comparison);
+      const rows = comparison && publicationCoverage(shop.id, comparison.rows, catalog, jobs);
+      return summary(shop, fragranceCoverage(assortment, rows), comparison);
     });
   });
 
-  route("POST", "/marketplaces/sync", "Queue read-only marketplace synchronization", {
+  route("POST", "/marketplaces/sync", "Queue marketplace sync and reconcile authorized publication mappings", {
     description: "Queues one shop or all Ozon shops. Poll the shop list for completion. Counts are published only after fetching every product page and checking product archive status.",
     body: object({ shopId: uuid }, []), response: { 202: array(shopSchema) },
-  }, async ({ body }, reply) => {
+  }, async ({ body, erpStaff }, reply) => {
     const shops = await readShops(db);
     const targets = body.shopId ? shops.filter(s => s.id === body.shopId) : shops;
     if (!targets.length && body.shopId) return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Shop not found." });
-    for (const shop of targets) start(shop);
+    for (const shop of targets) start(shop, erpStaff);
     return reply.code(202).send(shops.map(shop => summary(shop)));
   });
 
@@ -165,23 +182,36 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     params, body: object({ perfumeId: bigint, volumes: { ...array(volume), minItems: 1, maxItems: 7, uniqueItems: true },
       description: { ...text, maxLength: 4000 } }, ["perfumeId", "volumes"]),
     response: { 200: object({ drafts: array(draft), issues: array(issue), importPreview }, ["drafts", "issues"]) },
-  }, async ({ params, body }, reply) => {
+  }, async ({ params, body, erpStaff }, reply) => {
     const shop = (await readShops(db)).find(s => s.id === params.shopId);
     if (!shop) return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Shop not found." });
     const entry = snapshots.get(shop.id);
-    const result = await prepareDrafts(db, shop, entry, body.perfumeId, body.volumes, body.description);
+    const result = await prepareDrafts(db, shop, entry, body.perfumeId, body.volumes, body.description, erpStaff);
     if (result.drafts.length && (entry !== snapshots.get(shop.id) || !freshSnapshot(entry))) {
       return { drafts: [], issues: [{ category: "Stale coverage", message: "Coverage changed. Refresh and try again." }] };
     }
     return result;
   });
 
-  registerPublication(route, { db, snapshots, staging });
+  registerPublication(route, { server: fastify, log: fastify.log, db, snapshots, staging, ozonFactory, async refreshCoverage(job, staff) {
+    const entry = snapshots.get(job.shopId);
+    if (!entry?.client) return false;
+    const jobs = await entry.publications?.();
+    const products = await fetchNonArchivedProducts(entry.client, undefined, "motive", undefined, awaitingPublicationSku(job.shopId, jobs));
+    if (snapshots.get(job.shopId) !== entry || !products.some(p => p.sku === job.sku && p.productId === job.productId))
+      return false;
+    if (jobs?.length) await entry.reconcile(products, await readComparisonCatalog(db), jobs, staff);
+    if (snapshots.get(job.shopId) !== entry) return false;
+    entry.products = products;
+    entry.lastSync = new Date().toISOString();
+    await refreshComparisons();
+    return true;
+  } });
   if (staging) registerStaging(route, staging);
   let composing = false;
   route("POST", "/marketplaces/shops/:shopId/infographics", "Prepare private Motive review galleries", {
     params, body: object({ perfumeId: bigint, volumes: { ...array(volume), minItems: 1, maxItems: 7, uniqueItems: true },
-      previousJobId: uuid }, ["perfumeId", "volumes"]),
+      previousJobId: uuid, separateVolumes: flag }, ["perfumeId", "volumes"]),
   }, async ({ params, body, erpStaff }, reply) => {
     reply.header("Cache-Control", "private, no-store");
     if (composing) return reply.code(409).send({ code: "ERP_IMAGE_BUSY", message: "Image preparation in progress. Retry shortly." });
@@ -190,7 +220,7 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
       const shop = (await readShops(db)).find(s => s.id === params.shopId);
       if (!shop) return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Shop not found." });
       const entry = snapshots.get(shop.id);
-      const checked = await prepareDrafts(db, shop, entry, body.perfumeId, body.volumes);
+      const checked = await prepareDrafts(db, shop, entry, body.perfumeId, body.volumes, "", erpStaff);
       const current = () => entry === snapshots.get(shop.id) && freshSnapshot(entry);
       if (checked.drafts.length !== body.volumes.length || !current())
         return { publishable: false, errors: checked.issues.length ? checked.issues.map(i => i.message) : ["Refresh coverage and prepare again."] };
@@ -198,7 +228,10 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
       if (!current()) return { publishable: false, errors: ["Coverage changed. Prepare drafts again."] };
       if (staging && result.variants.some(v => v.valid)) {
         try {
-          result.staging = await staging.generate(result, erpStaff.id, body.previousJobId);
+          if (body.separateVolumes) {
+            for (const variant of result.variants.filter(v => v.valid))
+              variant.staging = await staging.generate({ ...result, variants: [variant] }, erpStaff.id);
+          } else result.staging = await staging.generate(result, erpStaff.id, body.previousJobId);
         } catch {
           result.warnings.push("Local temporary storage failed. Regenerate before staging.");
         }
@@ -220,7 +253,8 @@ export default async function erpMatchingRoutes(fastify, { db, ozonFactory = cre
     if (!shop) return reply.code(404).send({ code: "ERP_SHOP_NOT_FOUND", message: "Shop not found." });
     const catalog = await readComparisonCatalog(db, true);
     const entry = snapshots.get(shop.id);
-    const rows = entry?.state === "ready" ? compareProducts(shop.id, entry.products, ...catalog, null).rows : null;
+    const rows = entry?.state === "ready" ? publicationCoverage(shop.id,
+      compareProducts(shop.id, entry.products, ...catalog, null).rows, catalog, await entry.publications?.()) : null;
     return { canPrepare: supportsDrafts(shop), lastSync: entry?.lastSync ?? null, ...fragranceWorkspace(catalog[1], rows) };
   });
 

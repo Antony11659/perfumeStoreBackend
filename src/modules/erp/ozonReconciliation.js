@@ -1,4 +1,5 @@
 import sharp from "sharp";
+import { marketplaceVolumeMl } from "./motiveTemplate.js";
 import { digest } from "./erpImageStudioRunner.js";
 
 export function identifier(value) {
@@ -9,6 +10,26 @@ export function identifier(value) {
 
 function money(value) {
   return typeof value === "string" && /^\d+(\.\d{1,2})?$/.test(value) ? Number(value) : NaN;
+}
+
+// An owner-confirmed correction applies only to the same persisted job and live identity.
+// Never rewrite the submitted payload or normalize arbitrary differences on other cards.
+export function reconciliationItem(job) {
+  const item = job.payload.items[0];
+  const correction = job.volumeCorrection;
+  if (!correction) return item;
+  const fields = ["jobId", "shopId", "perfumeId", "volume", "offerId", "taskId", "productId", "sku", "payloadChecksum"];
+  if (!job.identity?.variantId || correction.variantId !== job.identity.variantId ||
+      fields.some(key => !job[key] || correction[key] !== job[key]) ||
+      correction.original !== String(job.volume) || correction.live !== marketplaceVolumeMl(job.volume))
+    throw Error("Manual volume correction identity mismatch.");
+  const copy = structuredClone(item);
+  const attributes = copy.attributes.filter(a => a.id === 8163);
+  if (attributes.length !== 1 || attributes[0].values.length !== 1 ||
+      attributes[0].values[0].value !== correction.original)
+    throw Error("Manual volume correction source mismatch.");
+  attributes[0].values[0].value = correction.live;
+  return copy;
 }
 
 export function differences(item, product, details) {
@@ -27,7 +48,7 @@ export function differences(item, product, details) {
     const actual = rows[0]?.values?.[0];
     if (rows.length !== 1 || rows[0].values?.length !== 1 || (rows[0].complex_id ?? 0) !== 0 ||
         (actual?.dictionary_value_id ?? 0) !== (expected.dictionary_value_id ?? 0) ||
-        (id === 8163 ? !(expected.value === "5.1" ? /^5\.10*$/ : /^10(?:\.0+)?$/).test(actual?.value) : actual?.value !== expected.value))
+        (id === 8163 ? (!/^\d+(?:[.,]\d+)?$/.test(actual?.value) || Number(String(actual.value).replace(",", ".")) !== Number(expected.value)) : actual?.value !== expected.value))
       issues.push("attribute " + id);
   }
   return issues;
@@ -55,10 +76,10 @@ export async function consistentImage(original, remote) {
 }
 
 export async function verifyGallery(product, expected, original, fetcher = fetch) {
-  if (product.primary_image?.length !== 1 || !Array.isArray(product.images) || product.images.length !== 3)
-    throw Error("Expected one primary image and three supporting images.");
+  if (product.primary_image?.length !== 1 || !Array.isArray(product.images) || ![3,4].includes(expected.length) || product.images.length !== expected.length - 1)
+    throw Error("Expected one primary image and the approved supporting images.");
   const urls = [...product.primary_image, ...product.images];
-  if (new Set(urls).size !== 4) throw Error("Duplicate gallery URLs.");
+  if (new Set(urls).size !== expected.length) throw Error("Duplicate gallery URLs.");
   const evidence = [];
   for (const [index, raw] of urls.entries()) {
     const url = new URL(raw);

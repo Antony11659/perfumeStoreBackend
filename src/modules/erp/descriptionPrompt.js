@@ -10,7 +10,8 @@ const schema = {
 
 const instructions = `Write one concise, natural, inviting professional Russian Ozon fragrance description shared by all sizes.
 Use only verified master facts. Include the exact fragrance name once. Use Russian prose, no markup or lists.
-Focus on the audience and the character of the verified family. Two or three sentences are enough.
+Never mention GTIN, Data Matrix, marking, certificates, declarations, customs, VAT or ERP.
+Focus on the wearing experience, the audience and the character of the verified family. Two or three sentences are enough.
 Do not name brands, suggest designer authenticity or claim a particular product origin.
 No ingredients, specific notes, longevity, concentration, manufacturing country, safety or compliance statements.
 No volumes, numbers, prices, discounts, promotions, gifts, shipping, hashtags or keyword repetition.

@@ -1,4 +1,4 @@
-import { motiveV1 as template } from "./motiveTemplate.js";
+import { motiveV1 as template, marketplaceVolumeMl, validMotiveVolume, sampleExempt } from "./motiveTemplate.js";
 
 const check = (status, message) => ({ status, message });
 const error = message => check("Blocking error", message);
@@ -93,14 +93,16 @@ function itemPreview(d, images, customs) {
       d.title.split(/\s+/).some(word => [...word].length > 27) || /[^.,!?;:]{151}|[<>]|\p{Extended_Pictographic}/u.test(d.title))
     checks.push(error("Review title or Offer ID against seller naming guidance (200 and 50 characters)."));
   const marking = d.attributes.filter(a => a.id === 23536);
-  if (template.marking !== true || d.marking !== template.marking || marking.length !== 1 ||
-      marking[0].value !== String(template.marking) || marking[0].dictionaryId != null)
-    checks.push(error("Motive requires exactly one mandatory marking attribute 23536 with string value true."));
+  const required = !sampleExempt(d.volumeMl);
+  if (template.marking !== true || d.marking !== required || marking.length !== 1 ||
+      marking[0].value !== String(required) || marking[0].dictionaryId != null)
+    checks.push(error("Motive requires exactly one mandatory marking attribute 23536 with string value " + required + "."));
   const config = template.volumes[d.volumeMl];
+  const declared = marketplaceVolumeMl(d.volumeMl);
   if (!config || !Object.entries(config).every(([k, v]) => Number.isSafeInteger(v) && v > 0 && d[k] === v) ||
       d.currency !== template.currency || d.dimensionUnit !== template.dimensionUnit || d.weightUnit !== template.weightUnit ||
       d.categoryId !== template.categoryId || d.typeId !== template.typeId ||
-      !d.attributes.some(a => a.id === 8163 && a.value === String(d.volumeMl)))
+      !declared || d.marketplaceVolumeMl !== declared)
     checks.push(error("Volume, price, packaging, category or units differ from template."));
   if (!checks.length) checks.push(valid("Naming lengths, registered volume, price, currency and packaging."));
   const media = imageFields(images);
@@ -117,6 +119,8 @@ function itemPreview(d, images, customs) {
       }],
     })),
   };
+  if (!validMotiveVolume(item, d.volumeMl))
+    checks.push(error("Motive title and attribute 8163 must both declare " + declared + " ml for this offer."));
   return { item, volumeMl: d.volumeMl, checks };
 }
 

@@ -217,7 +217,7 @@ export async function createOzonStaging({ storage, root = join(homedir(), ".cach
       galleries.push({ volume: row.volume, images });
     }
     requireState(!expired(job));
-    return { ...summary(job), sourceSha256: job.sourceSha256, templateVersion: job.templateVersion, galleries };
+    return { ...summary(job), name: job.name, gender: job.gender, sourceSha256: job.sourceSha256, templateVersion: job.templateVersion, galleries };
   }
 
   async function original(id, scope, sha) {

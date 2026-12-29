@@ -27,6 +27,7 @@ export function hasDesigner(text, brands) {
 }
 
 const restrictions = [
+  [/гтин|дата\s*матрикс|декларац|тамож|ндс|налог|уч[её]тн|штрих.?код|маркиров|сертифик|честный знак/iu, "Remove administrative and regulatory text."],
   [/\d|миллилитр|\bml\b|(?:^|\s)мл(?:\s|$)/iu, "Remove quantities and volume references."],
   [/₽|[%$€]|рубл|руб\.|цен[ауы]|стоимост|скид|акци[яию]|подар|бонус|достав|бесплат|закаж|заказ|отправ|купить|промокод/iu, "Remove pricing, promotions and fulfilment promises."],
   [/стойк|держится|длительн|часов|весь день|шлейф|концентрац|парфюмированн|туалетн|маслян|экстракт|парфюмерн[а-я]* вод|eau de|extrait/iu, "Remove unverified performance or concentration claims."],

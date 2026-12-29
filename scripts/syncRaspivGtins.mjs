@@ -1,5 +1,6 @@
 // Stage 7.1 registry reconciliation. Read-only unless explicitly run with --insert.
 import { supabase as db } from "../src/lib/supabase.js";
+import { registeredVolumeMl } from "../src/modules/erp/motiveTemplate.js";
 import { createOzonClient } from "../src/modules/ozon/ozonClient.js";
 
 const shop = "4f67992a-480f-4e95-947e-8f981fbae9db";
@@ -64,15 +65,15 @@ for (const codes of marks.values()) {
 }
 for (const p of rows) {
   const a = attrs.get(p.product_id);
-  const volumes = a?.attributes.filter(x => x.id === 8163).flatMap(x => x.values.map(y => Number(y.value))) ?? [];
-  const volume = volumes.length === 1 && [1,3,5,10,20,30,50].find(n => volumes[0] === n || volumes[0] === n + 0.1);
+  const volumes = a?.attributes.filter(x => x.id === 8163).flatMap(x => x.values.map(y => y.value)) ?? [];
+  const volume = volumes.length === 1 ? registeredVolumeMl(volumes[0]) : null;
   const matches = mappings.filter(x => x.sku === String(p.sku));
   if (matches.length !== 1) continue;
   const [m] = matches;
   const vs = variants.filter(x => x.perfume_id === m.perfume_id && x.volume_ml === m.volume_ml);
   if (vs.length !== 1) continue;
   p.variant = vs[0].id;
-  p.matchesSource = a?.sku === p.sku && a.offer_id === p.offer_id && volume === m.volume_ml;
+  p.matchesSource = a?.sku === p.sku && a.offer_id === p.offer_id && volume !== null && volume === m.volume_ml;
   const values = byVariant.get(p.variant) ?? new Set();
   for (const code of marks.get(p.sku) ?? []) values.add(code);
   byVariant.set(p.variant, values);

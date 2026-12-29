@@ -10,7 +10,7 @@ function marketplaceId(value) {
 
 const missingSku = value => value == null || value === 0 || value === "0";
 
-export async function fetchNonArchivedProducts(client, wait = sleep, shopCode, offers) {
+export async function fetchNonArchivedProducts(client, wait = sleep, shopCode, offers, awaitingSku) {
   async function post(path, payload) {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -74,6 +74,7 @@ export async function fetchNonArchivedProducts(client, wait = sleep, shopCode, o
     for (const id of batch) {
       const listing = listings.get(id);
       const info = byId.get(id);
+      if (!info && awaitingSku?.(id, listing.offer_id)) continue;
       if (typeof info?.is_archived !== "boolean") {
         throw new Error("Marketplace archive status is incomplete. Refresh again.");
       }
@@ -83,7 +84,12 @@ export async function fetchNonArchivedProducts(client, wait = sleep, shopCode, o
       const sku = marketplaceId(source);
       const offerId = marketplaceText(info.offer_id) ?? marketplaceText(listing.offer_id);
       if (offers && offerId && !offers.has(offerId)) offers.set(offerId, "active");
+      const publicationRejected = !!info.statuses?.status_failed ||
+        [info.statuses?.moderate_status, info.statuses?.validation_status].some(s => /fail|declin|reject|error|denied/i.test(s)) ||
+        !!info.errors?.some(e => /^(error_level_)?error$/i.test(e.level));
       if (!sku) {
+        if (!publicationRejected && missingSku(listing.sku) && missingSku(info.sku) &&
+            listing.offer_id === offerId && awaitingSku?.(id, offerId)) continue;
         if (info.statuses?.is_created === false && missingSku(listing.sku) && missingSku(info.sku)
           && Array.isArray(info.sources) && info.sources.length === 0) {
           console.warn("Skipping uncreated Ozon product without a SKU", { shopCode, productId: id, offerId });
@@ -97,7 +103,10 @@ export async function fetchNonArchivedProducts(client, wait = sleep, shopCode, o
       }
       products.set(sku, {
         ...productMetadata(info),
-        ...(offers && { approved: info.statuses?.moderate_status === "approved" &&
+        ...(offers && { publicationRejected, pendingModeration: info.statuses?.is_created === true && !info.statuses.status_failed &&
+          !!info.statuses.moderate_status && !/fail|declin|reject|error|denied/i.test(info.statuses.moderate_status) &&
+          info.statuses.validation_status === "success" && !info.errors?.length,
+          approved: info.statuses?.moderate_status === "approved" &&
           info.statuses.validation_status === "success" && !info.errors?.length }),
         sku, productId: id, name: marketplaceText(info.name) ?? "Product title unavailable",
         offerId,
@@ -248,7 +257,7 @@ function coverageEvidence(assortment, rows) {
     unresolvedSkus++;
     const conflict = { sku: row.sku, status: row.status === "matched" ? "invalidVariant" : row.status,
       volumeMl: mapping?.volumeMl ?? null };
-    if (mapping && ["matched", "ambiguous", "inactive", "archived"].includes(row.status)) {
+    if (mapping && ["matched", "ambiguous", "inactive", "archived", "publicationPending"].includes(row.status)) {
       item?.conflicts.push(conflict);
     } else {
       unassigned.push(conflict);
@@ -257,7 +266,7 @@ function coverageEvidence(assortment, rows) {
   let listed = 0;
   let unknown = 0;
   for (const item of evidence.values()) {
-    if (item.volumes.size) {
+    if (item.volumes.size || item.conflicts.some(c => c.status === "publicationPending")) {
       item.status = targetVolumes.every(v => item.volumes.has(v)) ? "complete" : "partial";
       listed++;
     } else if (!rows || unassigned.length || item.conflicts.length) {
