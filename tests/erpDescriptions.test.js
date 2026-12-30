@@ -54,7 +54,7 @@ async function setup(t, { env = enabled, master = perfume, output = answer, sour
     prompts.push(req);
     await new Promise(resolve => setTimeout(resolve, 20));
     if (fault) throw fault;
-    return { status: "completed", output_text: JSON.stringify(output), model: "fixture", usage: { input_tokens: 12, output_tokens: 8, total_tokens: 20 } };
+    return { status: "completed", output_text: JSON.stringify(Array.isArray(output) ? output.shift() : output), model: "fixture", usage: { input_tokens: 12, output_tokens: 8, total_tokens: 20 } };
   } } };
   const app = Fastify();
   t.after(() => app.close());
@@ -113,6 +113,35 @@ test("master-only fallback, missing facts, archived record and prohibited name",
     assert.ok([404, 409].includes((await post()).statusCode));
     assert.equal(prompts.length, 0);
   }
+});
+
+test("correct English family labels once while preserving exact catalog spelling", async t => {
+  for (const name of ["Narcotic Delight", "L'Interdit", "Café d’Été", "Salt & Sage"]) {
+    const master = { ...perfume, name, fragrance_family: "Amber Gourmand" };
+    const bad = { ...answer, description: name + " — выразительный аромат семейства Amber Gourmand." };
+    const good = { ...answer, description: name + " — тёплый амбровый аромат с мягким гурманским характером." };
+    const { post, prompts } = await setup(t, { master, output: [bad, good] });
+    const response = await post();
+    assert.equal(response.json().description, good.description, response.body);
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1].instructions, /Latin letters/);
+    assert.equal(prompts[1].input, prompts[0].input);
+    assert.equal(prompts[1].model, prompts[0].model);
+  }
+});
+
+test("return the specific final failure and keep manual validation available", async t => {
+  const { post, prompts } = await setup(t, { output: [
+    { ...answer, description: text + " Floral Fruity" },
+    { ...answer, description: "Мягкий аромат создаёт лёгкое настроение." },
+  ] });
+  const response = await post();
+  assert.equal(response.statusCode, 409);
+  assert.match(response.json().message, /name does not match/);
+  assert.equal((await post({ perfumeId: "27", description: text }, "validate")).json().valid, true);
+  assert.equal(prompts.length, 2);
+  assert.match(validateDescription(perfume.name, perfume, []).join(), /15 Russian/);
+  assert.match(validateDescription(text.padEnd(4001), perfume, []).join(), /4,000/);
 });
 
 test("reject malformed structure, untrusted provenance and unsafe generated text", async t => {

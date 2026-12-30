@@ -1,6 +1,6 @@
 import { TextError } from "../../lib/openaiText.js";
 
-export const promptVersion = 1;
+export const promptVersion = 2;
 const strings = { type: "array", items: { type: "string" } };
 const schema = {
   type: "object", additionalProperties: false,
@@ -9,7 +9,10 @@ const schema = {
 };
 
 const instructions = `Write one concise, natural, inviting professional Russian Ozon fragrance description shared by all sizes.
-Use only verified master facts. Include the exact fragrance name once. Use Russian prose, no markup or lists.
+Use only verified master facts. Copy master.name verbatim once, preserving case, punctuation, accents and spacing. Never translate or transliterate it.
+Outside that name use only Russian Cyrillic prose, at least 15 Russian letters. Keep the entire description under 4000 characters.
+Express master.family naturally in Russian or omit it. Never copy English family labels or gender codes.
+Describe the mood without inferring any individual notes from the name, family or style cues. No markup or lists.
 Never mention GTIN, Data Matrix, marking, certificates, declarations, customs, VAT or ERP.
 Focus on the wearing experience, the audience and the character of the verified family. Two or three sentences are enough.
 Do not name brands, suggest designer authenticity or claim a particular product origin.

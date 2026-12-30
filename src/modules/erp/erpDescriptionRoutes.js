@@ -29,14 +29,30 @@ async function generate(context, service) {
     references: [], warnings: ["Reference lookup unavailable. Only verified master information was used."],
   }));
   const sources = [{ id: "master", origins: [] }, ...references.map(({ id, origins }) => ({ id, origins }))];
-  const { output, model, usage } = await service.generate(descriptionRequest(perfume, references));
-  checkOutput(output, sources);
-  const errors = validateDescription(output.description, perfume, brands);
-  if (!output.description.includes(perfume.name)) errors.push("The generated fragrance name does not match the catalog.");
-  if (errors.length) throw new TextError("invalid", errors.join(" "));
-  if ([...output.warnings, ...output.missingInformation].some(s => hasDesigner(s, brands))) {
-    throw new TextError("invalid", "Designer reference detected in generated metadata.");
+  const request = descriptionRequest(perfume, references);
+  function validateOutput(output) {
+    checkOutput(output, sources);
+    const errors = validateDescription(output.description, perfume, brands);
+    if (!output.description.includes(perfume.name)) errors.push("The generated fragrance name does not match the catalog.");
+    if (errors.length) throw new TextError("invalid", errors.join(" "));
+    if ([...output.warnings, ...output.missingInformation].some(s => hasDesigner(s, brands))) {
+      throw new TextError("invalid", "Designer reference detected in generated metadata.");
+    }
   }
+
+  let result = await service.generate(request);
+  try {
+    validateOutput(result.output);
+  } catch (error) {
+    if (!(error instanceof TextError) || error.code !== "invalid") throw error;
+    // Only retry completed, parsed responses. Never feed rejected model text back as instructions.
+    result = await service.generate({
+      ...request,
+      instructions: request.instructions + "\nWrite a fresh description correcting these validation errors: " + error.message,
+    });
+    validateOutput(result.output);
+  }
+  const { output, model, usage } = result;
   if (!references.length) warnings.push("Master catalog only. No reference text was used.");
   return {
     ...output, warnings: [...warnings, ...output.warnings], sources, model, usage, promptVersion,

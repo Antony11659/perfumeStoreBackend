@@ -46,10 +46,10 @@ export function validateDescription(description, perfume, brands) {
   const errors = [];
   if (!description.trim()) return ["Description missing."];
   if (hasDesigner(description, brands)) errors.push("Remove designer brand references.");
-  const prose = description.normalize("NFKC").split(perfume.name).join(" ");
-  if (description.length > 4000 || (prose.match(/[а-яё]/gi) ?? []).length < 15 || /[a-z]/i.test(prose)) {
-    errors.push("Use Russian prose and the exact fragrance name, up to 4,000 characters.");
-  }
+  const prose = description.split(perfume.name).join(" ").normalize("NFKC");
+  if (description.length > 4000) errors.push("Shorten the description to 4,000 characters or fewer.");
+  if ((prose.match(/[а-яё]/gi) ?? []).length < 15) errors.push("Write at least 15 Russian letters outside the fragrance name.");
+  if (/\p{Script=Latin}/u.test(prose)) errors.push("Remove Latin letters outside the exact fragrance name. Write the fragrance family in Russian or omit it.");
   for (const [pattern, message] of restrictions) if (pattern.test(prose)) errors.push(message);
   const family = (perfume.fragrance_family ?? "").toLowerCase();
   if (scentTerms.some(([en, ru]) => prose.toLowerCase().includes(ru) && !family.includes(en) && !family.includes(ru)) ||
